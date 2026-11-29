@@ -814,7 +814,54 @@
 
 .flowFoundList {
   flex: none;
-  max-height: 220px;
+  /* Room for a long run (a mylist of 81 series) without scrolling a sliver. */
+  max-height: 45vh;
+}
+
+/* A replay result: the toggle of its listed videos sits at the row's right edge, and the
+   titles open under the row's text. */
+.flowResultRow {
+  flex-wrap: wrap;
+}
+
+.flowEntriesToggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.flowEntriesToggle:hover {
+  text-decoration: underline;
+}
+
+.flowEntries {
+  flex-basis: 100%;
+  display: grid;
+  gap: 2px;
+  max-height: 200px;
+  margin: 2px 0 0;
+  padding: 0 0 0 44px;
+  overflow: auto;
+  list-style: decimal;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.foundList .flowEntries li {
+  display: list-item;
+  padding: 0;
+  overflow-wrap: anywhere;
 }
 
 .foundList {

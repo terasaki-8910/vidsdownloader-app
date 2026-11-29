@@ -11,6 +11,8 @@ import {
   LocateFixed,
   Lock,
   MousePointerClick,
+  ChevronDown,
+  ChevronRight,
   Plus,
   Repeat2,
   RotateCw,
@@ -179,6 +181,8 @@ export function BrowserView({ onOpenSites }: BrowserViewProps) {
   const [flowResults, setFlowResults] = useState<FlowReplayItem[]>([]);
   const [flowCapped, setFlowCapped] = useState(false);
   const [selectedFlowResults, setSelectedFlowResults] = useState<Record<number, boolean>>({});
+  /** Result rows whose listed videos are shown. */
+  const [openEntries, setOpenEntries] = useState<Record<number, boolean>>({});
   const [savedPages, setSavedPages] = useState<SavedPage[]>([]);
   /** The toolbar's copy-link button shows a check for a moment after the link was copied. */
   const [linkCopied, setLinkCopied] = useState(false);
@@ -219,15 +223,19 @@ export function BrowserView({ onOpenSites }: BrowserViewProps) {
   const shownItems = filtered ? filtered.shown : (collect?.items ?? []);
   const uploaders = useMemo(() => uploaderCounts(collect?.items ?? [], metaOf), [collect, metaOf]);
   const collectSelectedCount = shownItems.filter((item) => selectedUrls[item.url] !== false).length;
-  const flowSelectableCount = flowResults.filter(queueableFlowResult).length;
-  const flowSelectedCount = flowResults.filter(
-    (item, index) => queueableFlowResult(item) && selectedFlowResults[index] !== false,
-  ).length;
+  // A result counts as the videos it queues: a listed series as its episodes.
+  const flowSelectableCount = sumVideos(flowResults.filter(queueableFlowResult));
+  const flowSelectedCount = sumVideos(
+    flowResults.filter((item, index) => queueableFlowResult(item) && selectedFlowResults[index] !== false),
+  );
+  const flowVideoCount = sumVideos(flowResults);
+  /** Result pages whose videos are still being listed. */
+  const flowListingLeft = flowResults.filter((item) => item.listing === "pending").length;
   const selectedCount = collectSelectedCount + flowSelectedCount;
   const selectableCount = shownItems.length + flowSelectableCount;
   const allSelected = selectableCount > 0 && selectedCount === selectableCount;
   const trayOpen = collect !== null || flow !== null || (savedFlows.length > 0 && !savedFlowsDismissed);
-  const trayItemCount = (collect?.items.length ?? 0) + flowResults.length;
+  const trayItemCount = (collect?.items.length ?? 0) + flowVideoCount;
   const scrollAction = collect ? scrollButton(collect, t.browser) : null;
   const closeFilter = useCallback(() => setFilterOpen(false), []);
   /** Found items whose look-up has not come back, while the app is still at it. */
@@ -547,6 +555,20 @@ ${collect.shape}` : null;
     [],
   );
 
+  // A result's page has been listed with yt-dlp: its videos (a series' episodes) take its place.
+  useEffect(
+    () =>
+      ipc.on("flow-listed", ({ index, listing, entries }) => {
+        if (replayEpoch.current !== activeReplay.current) return;
+        setFlowResults((previous) =>
+          index < previous.length
+            ? previous.map((item, position) => (position === index ? { ...item, listing, entries } : item))
+            : previous,
+        );
+      }),
+    [],
+  );
+
   useEffect(() => {
     if (allCheckboxRef.current) {
       allCheckboxRef.current.indeterminate = selectedCount > 0 && !allSelected;
@@ -781,6 +803,7 @@ ${collect.shape}` : null;
     setFlowMismatch(null);
     setFlowResults([]);
     setSelectedFlowResults({});
+    setOpenEntries({});
     setFlowCapped(false);
     setFlowProgress({ done: 0, total: replayCount(flow, flowScopes) });
     try {
@@ -922,6 +945,7 @@ ${collect.shape}` : null;
       setFlowResults([]);
       setFlowCapped(false);
       setSelectedFlowResults({});
+      setOpenEntries({});
       setSavedFlowsDismissed(true);
       setFlowMismatch(null);
       setSavedFlowId(null);
@@ -1030,10 +1054,21 @@ ${collect.shape}` : null;
         );
       }
       const flowMethod = savedFlowId == null ? undefined : ({ kind: "flow", id: savedFlowId } as const);
-      // A replay that ended on a page queues that page like a pasted URL (a series or a playlist
-      // becomes one job per entry); one page checked twice goes once.
-      const flowPages = [...new Set(chosenFlow.flatMap((item) => (item.page ? [item.page] : [])))];
-      if (flowPages.length > 0) await enqueue(flowPages, settings.defaultPreset, flowMethod);
+      // A replay that ended on a page queues the videos yt-dlp listed there (a series' episodes),
+      // or the page itself when it is not a list or still being listed (the job then splits it
+      // the usual way). A URL checked twice goes once.
+      const flowUrls = [
+        ...new Set(
+          chosenFlow.flatMap((item) => {
+            if (!item.page) return [];
+            if (item.listing === "listed" && item.entries && item.entries.length > 0) {
+              return item.entries.map((entry) => entry.url);
+            }
+            return [item.page];
+          }),
+        ),
+      ];
+      if (flowUrls.length > 0) await enqueue(flowUrls, settings.defaultPreset, flowMethod);
       const flowMedia = chosenFlow.filter((item) => item.page === null && item.media !== null);
       if (flow && flowMedia.length > 0) {
         await enqueuePageMedia({
@@ -1613,7 +1648,11 @@ ${collect.shape}` : null;
                     {replaying ? t.browser.flowReplaying : t.browser.flowReplay}
                   </button>
                   {(replaying || flowProgress.total > 0) && (
-                    <span aria-live="polite">{t.browser.flowProgress(flowProgress.done, flowProgress.total)}</span>
+                    <span aria-live="polite">
+                      {replaying && flowProgress.done >= flowProgress.total && flowListingLeft > 0
+                        ? t.browser.flowListingLeft(flowListingLeft)
+                        : t.browser.flowProgress(flowProgress.done, flowProgress.total)}
+                    </span>
                   )}
                   {replaying && (
                     <button type="button" className={styles.textButton} onClick={() => void stopReplay()}>
@@ -1648,36 +1687,52 @@ ${collect.shape}` : null;
 
             {flowResults.length > 0 && (
               <section className={styles.flowResultSection} aria-labelledby="flow-results-title">
-                <h3 id="flow-results-title">{t.browser.flowResults(flowResults.length)}</h3>
+                <h3 id="flow-results-title">{t.browser.flowResults(flowVideoCount)}</h3>
                 <ul className={`${styles.foundList} ${styles.flowFoundList}`}>
-                  {flowResults.map((item, index) => (
-                    <li key={`${item.replayLabel}-${index}`}>
-                      <label>
-                        <input
-                          type="checkbox"
-                          disabled={!queueableFlowResult(item)}
-                          checked={queueableFlowResult(item) && selectedFlowResults[index] !== false}
-                          onChange={(event) =>
-                            setSelectedFlowResults((previous) => ({ ...previous, [index]: event.target.checked }))
-                          }
-                        />
-                        <div>
-                          <span title={item.replayLabel}>{item.replayLabel}</span>
-                          <p className={styles.adsNote} title={item.page ?? item.media ?? undefined}>
-                            {item.mismatch
-                              ? t.browser.flowMismatch(item.mismatch)
-                              : item.page
-                                ? item.duplicate
-                                  ? `${pageLabel(item.page)} · ${t.browser.flowDuplicatePage}`
-                                  : pageLabel(item.page)
-                                : item.media
-                                  ? safeHost(item.media)
-                                  : t.browser.flowNoMedia}
-                          </p>
-                        </div>
-                      </label>
-                    </li>
-                  ))}
+                  {flowResults.map((item, index) => {
+                    const entries = item.listing === "listed" ? (item.entries ?? []) : [];
+                    const open = openEntries[index] === true;
+                    return (
+                      <li key={`${item.replayLabel}-${index}`} className={styles.flowResultRow}>
+                        <label>
+                          <input
+                            type="checkbox"
+                            disabled={!queueableFlowResult(item)}
+                            checked={queueableFlowResult(item) && selectedFlowResults[index] !== false}
+                            onChange={(event) =>
+                              setSelectedFlowResults((previous) => ({ ...previous, [index]: event.target.checked }))
+                            }
+                          />
+                          <div>
+                            <span title={item.replayLabel}>{item.replayLabel}</span>
+                            <p className={styles.adsNote} title={item.page ?? item.media ?? undefined}>
+                              {flowResultNote(item, t.browser)}
+                            </p>
+                          </div>
+                        </label>
+                        {entries.length > 0 && (
+                          <button
+                            type="button"
+                            className={styles.flowEntriesToggle}
+                            aria-expanded={open}
+                            onClick={() => setOpenEntries((previous) => ({ ...previous, [index]: !open }))}
+                          >
+                            {open ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+                            {t.browser.flowVideoCount(entries.length)}
+                          </button>
+                        )}
+                        {open && entries.length > 0 && (
+                          <ol className={styles.flowEntries}>
+                            {entries.map((entry) => (
+                              <li key={entry.url} title={entry.url}>
+                                {entry.title || pageLabel(entry.url)}
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               </section>
             )}
@@ -1887,6 +1942,30 @@ function queueableFlowResult(item: FlowReplayItem): boolean {
 /** Checked when listed, except a page an earlier result already has. */
 function initiallyChecked(item: FlowReplayItem): boolean {
   return queueableFlowResult(item) && !item.duplicate;
+}
+
+/** The videos a result queues: a listed page's entries, else the page or the video itself. */
+function videoCount(item: FlowReplayItem): number {
+  if (!queueableFlowResult(item)) return 0;
+  if (item.listing === "listed" && item.entries && item.entries.length > 0) return item.entries.length;
+  return 1;
+}
+
+function sumVideos(items: FlowReplayItem[]): number {
+  return items.reduce((total, item) => total + videoCount(item), 0);
+}
+
+/** A result row's second line: why it failed, or the page it ended on and how its listing stands. */
+function flowResultNote(item: FlowReplayItem, text: Translations["browser"]): string {
+  if (item.mismatch) return text.flowMismatch(item.mismatch);
+  if (item.page) {
+    const page = pageLabel(item.page);
+    if (item.duplicate) return `${page} · ${text.flowDuplicatePage}`;
+    if (item.listing === "pending") return `${page} · ${text.flowListing}`;
+    if (item.listing === "unlisted") return `${page} · ${text.flowNotList}`;
+    return page;
+  }
+  return item.media ? safeHost(item.media) : text.flowNoMedia;
 }
 
 /** A result page as listed: host and path, without the scheme or a trailing slash. */

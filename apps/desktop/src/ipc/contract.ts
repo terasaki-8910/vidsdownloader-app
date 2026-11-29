@@ -321,6 +321,18 @@ export interface FlowReplayItem {
   mismatch: string | null;
   /** An earlier result of the run already has this page. */
   duplicate: boolean;
+  /** Listing `page` with yt-dlp: not a page, under way, listed, or not a list (queued as the page). */
+  listing: FlowListing;
+  /** The videos of `page` once listed (a series' episodes), queued in its place. */
+  entries: FlowEntry[] | null;
+}
+
+export type FlowListing = "none" | "pending" | "listed" | "unlisted";
+
+/** One video of a listed result page. */
+export interface FlowEntry {
+  url: string;
+  title: string | null;
 }
 
 export interface FlowRecordStatus {
@@ -842,6 +854,8 @@ export interface Events {
   "flow-record-ended": { steps: number };
   /** A replay finished (`item`), or a run started (`done` 0, no item). */
   "flow-progress": { done: number; total: number; item?: FlowReplayItem };
+  /** A result's page was listed with yt-dlp (entries null: not a list, queued as the page). */
+  "flow-listed": { index: number; listing: FlowListing; entries: FlowEntry[] | null };
   /** The site list changed (sites, accounts or their login status). */
   "sites-updated": Site[];
   /** A job was added or changed; the payload is the whole row. */

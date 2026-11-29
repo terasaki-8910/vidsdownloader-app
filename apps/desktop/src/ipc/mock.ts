@@ -93,6 +93,7 @@ const listeners: { [K in keyof Events]: Set<(payload: Events[K]) => void> } = {
   "flow-record-progress": new Set(),
   "flow-record-ended": new Set(),
   "flow-progress": new Set(),
+  "flow-listed": new Set(),
   "sites-updated": new Set(),
   "job-removed": new Set(),
   "library-updated": new Set(),
@@ -2954,13 +2955,16 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
         if (pages) {
           const { series, name } = MOCK_PAGES_RESULTS[index];
           const page = series === null ? null : `https://www.nicovideo.jp/series/${series}`;
+          const duplicate = page !== null && results.some((earlier) => earlier.page === page);
           item = {
             replayLabel: name,
             media: null,
             page,
             pageUrl: null,
             mismatch: page === null ? "見本アニメ" : null,
-            duplicate: page !== null && results.some((earlier) => earlier.page === page),
+            duplicate,
+            listing: page !== null && !duplicate ? "pending" : "none",
+            entries: null,
           };
         } else {
           // With #mockFlow=1 the first replay shows a step that no longer matched.
@@ -2972,10 +2976,28 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
             pageUrl: mismatch ? null : `${MOCK_FLOW_URL}?card=${index + 1}`,
             mismatch,
             duplicate: false,
+            listing: "none",
+            entries: null,
           };
         }
         results.push(item);
         emit("flow-progress", { done: done + 1, total, item });
+      }
+      // Each series page of #mockFlow=pages is "listed" a moment later, the way yt-dlp's listing
+      // follows the replays; the last one is not a list.
+      for (const [position, item] of results.entries()) {
+        if (item.listing !== "pending" || !item.page) continue;
+        await delay(300);
+        const unlisted = position === results.length - 1;
+        const entries = unlisted
+          ? null
+          : Array.from({ length: 12 + position }, (_, episode) => ({
+              url: `https://www.nicovideo.jp/watch/so${200000 + position * 100 + episode}`,
+              title: `${item.replayLabel}　第${episode + 1}話`,
+            }));
+        item.listing = unlisted ? "unlisted" : "listed";
+        item.entries = entries;
+        emit("flow-listed", { index: position, listing: item.listing, entries });
       }
       return { results, capped: false, total, stopped: false };
     }

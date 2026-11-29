@@ -417,6 +417,14 @@ export interface Translations {
     flowNoMedia: string;
     /** A replay result whose page an earlier result already has. */
     flowDuplicatePage: string;
+    /** A result page whose videos yt-dlp is listing. */
+    flowListing: string;
+    /** The replays are done; this many result pages are still being listed. */
+    flowListingLeft: (count: number) => string;
+    /** A result page yt-dlp cannot list: the page itself is queued. */
+    flowNotList: string;
+    /** The videos a listed result page holds (its toggle). */
+    flowVideoCount: (count: number) => string;
     flowName: string;
     flowSave: string;
     flowSaved: string;

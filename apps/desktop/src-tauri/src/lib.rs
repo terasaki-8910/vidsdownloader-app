@@ -6,6 +6,7 @@ mod collector;
 mod commands;
 mod comments_commands;
 mod flow;
+mod flow_pages;
 mod library_commands;
 mod login_import;
 mod media;

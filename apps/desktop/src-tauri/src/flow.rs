@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, State, Url};
 use vids_core::page_media::{MediaCandidate, add_candidate};
+use vids_core::queue::CancelToken;
 use vids_core::store::{Flow as StoredFlow, NewFlow, Store};
 
 use crate::browser::{BrowserManager, BrowserProfile, MEDIA_SCRIPT, ResourceResponse};
+use crate::flow_pages::{self, FlowEntry};
 use crate::page_media::PLAY_SCRIPT;
 use crate::sites;
 use crate::state::{AppState, lock_recover};
@@ -27,6 +29,8 @@ const REPLAY_PAUSE: Duration = Duration::from_secs(1);
 /// R19-3 A: the same limit as a list split into one job per entry.
 const MAX_REPLAYS: usize = 300;
 const REPLAY_CANCELED: &str = "flow replay canceled";
+/// Pages listed with yt-dlp at once while the replays go on.
+const LISTINGS_AT_ONCE: usize = 3;
 const MAX_NAME_CHARS: usize = 80;
 const STEP_MISMATCH_PREFIX: &str = "flow-step-mismatch:";
 const RECORDER_SCRIPT: &str = include_str!("flow_recorder.js");
@@ -113,6 +117,22 @@ pub struct FlowReplayItem {
     pub mismatch: Option<String>,
     /// An earlier result of this run already has this page.
     pub duplicate: bool,
+    /// Where listing `page` with yt-dlp stands.
+    pub listing: FlowListing,
+    /// The videos of `page` once it is listed (a series' episodes), queued in its place.
+    pub entries: Option<Vec<FlowEntry>>,
+}
+
+/// Listing a result's page with yt-dlp: not a page (or a duplicate one), under way, listed, or
+/// not a list yt-dlp can read (the page itself is queued, as before).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FlowListing {
+    #[default]
+    None,
+    Pending,
+    Listed,
+    Unlisted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -526,6 +546,11 @@ impl FlowManager {
         let mut results: Vec<FlowReplayItem> = Vec::with_capacity(total);
         let mut stopped = false;
         let _ = app.emit("flow-progress", json!({ "done": 0, "total": total }));
+        // Each page a replay ends on is listed with yt-dlp while the replays go on, a few at a
+        // time; a listing that finishes is sent to the tray as `flow-listed`.
+        let listings_at_once = Arc::new(tokio::sync::Semaphore::new(LISTINGS_AT_ONCE));
+        let listing_cancel = CancelToken::new();
+        let mut listings = Vec::new();
 
         for (replay_index, run) in runs.iter().enumerate() {
             let mut item = match self
@@ -544,6 +569,16 @@ impl FlowManager {
                     .iter()
                     .any(|earlier| earlier.page.as_ref() == Some(page))
             });
+            if let Some(page) = item.page.clone().filter(|_| !item.duplicate) {
+                item.listing = FlowListing::Pending;
+                listings.push(spawn_listing(
+                    app,
+                    &listings_at_once,
+                    &listing_cancel,
+                    replay_index,
+                    page,
+                ));
+            }
             let _ = app.emit(
                 "flow-progress",
                 json!({ "done": replay_index + 1, "total": total, "item": item }),
@@ -552,6 +587,19 @@ impl FlowManager {
             if replay_index + 1 < total && self.cancelable_sleep(REPLAY_PAUSE).await.is_err() {
                 stopped = true;
                 break;
+            }
+        }
+        // A stopped run does not wait for listings: their pages are queued as they are (the job
+        // splits a series the usual way).
+        if stopped {
+            listing_cancel.cancel();
+        }
+        for listing in listings {
+            if let Ok((index, entries)) = listing.await
+                && let Some(item) = results.get_mut(index)
+            {
+                item.listing = listing_state(entries.as_ref());
+                item.entries = entries;
             }
         }
         if !stopped && let Some(label) = all_mismatch_label(&results) {
@@ -919,6 +967,41 @@ impl FlowManager {
             .map_or(BrowserProfile::General, |(_, account)| {
                 BrowserProfile::Account(account.id)
             })
+    }
+}
+
+/// Lists one result's page with yt-dlp once a slot is free and tells the tray (`flow-listed`);
+/// resolves to the result's index and its videos (`None`: queue the page as it is).
+fn spawn_listing(
+    app: &AppHandle,
+    slots: &Arc<tokio::sync::Semaphore>,
+    cancel: &CancelToken,
+    index: usize,
+    page: String,
+) -> tauri::async_runtime::JoinHandle<(usize, Option<Vec<FlowEntry>>)> {
+    let app = app.clone();
+    let slots = Arc::clone(slots);
+    let cancel = cancel.clone();
+    tauri::async_runtime::spawn(async move {
+        let _slot = slots.acquire_owned().await;
+        let entries = if cancel.is_cancelled() {
+            None
+        } else {
+            flow_pages::list_page(&app, &page, &cancel).await
+        };
+        let _ = app.emit(
+            "flow-listed",
+            json!({ "index": index, "listing": listing_state(entries.as_ref()), "entries": entries }),
+        );
+        (index, entries)
+    })
+}
+
+fn listing_state(entries: Option<&Vec<FlowEntry>>) -> FlowListing {
+    if entries.is_some() {
+        FlowListing::Listed
+    } else {
+        FlowListing::Unlisted
     }
 }
 
