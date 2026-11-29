@@ -68,8 +68,11 @@ export interface DebugHashState {
   mockPick?: "empty" | "active" | "picked";
   /** Mock backend only: three saved pages (the start page's list; a filled star on their URLs). */
   mockSaved?: boolean;
-  /** Mock backend only: show the recorded-flow prototype with a two-step flow. */
-  mockFlow?: boolean;
+  /**
+   * Mock backend only: a two-step learned flow in the tray; "1" ends on a video (its first
+   * replay mismatches), "pages" ends on series pages (a duplicate and a mismatch among six).
+   */
+  mockFlow?: boolean | "pages";
   /** Mock backend only: start in login mode for the site with this domain. */
   mockLogin?: string;
   /** Mock backend only: YouTube gets a second account. */
@@ -191,6 +194,7 @@ export function readDebugHash(): DebugHashState {
   if (mockPick === "empty" || mockPick === "active" || mockPick === "picked") state.mockPick = mockPick;
   if (params.get("mockSaved") === "1") state.mockSaved = true;
   if (params.get("mockFlow") === "1") state.mockFlow = true;
+  else if (params.get("mockFlow") === "pages") state.mockFlow = "pages";
   const mockLogin = params.get("mockLogin");
   if (mockLogin) state.mockLogin = mockLogin;
   if (params.get("mockMulti") === "1") state.mockMulti = true;

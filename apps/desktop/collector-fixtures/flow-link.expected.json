@@ -1,0 +1,17 @@
+[
+  {
+    "fields": {
+      "steps": 1,
+      "step": {
+        "navigation": "link",
+        "href": "/watch/so12345678",
+        "hrefShape": "/watch/{id}",
+        "host": true
+      },
+      "navigating": "/watch/so12345678",
+      "defaultPrevented": true,
+      "secondPrevented": true,
+      "path": "/flow-link.html"
+    }
+  }
+]

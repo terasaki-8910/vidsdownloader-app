@@ -1,0 +1,9 @@
+[
+  {
+    "fields": {
+      "blank": { "steps": 1, "navigation": "link", "href": "/item/1", "navigating": "/item/1" },
+      "prevented": { "steps": 1, "navigation": "none", "href": "/item/2", "navigating": null },
+      "hash": { "steps": 1, "navigation": "none", "href": null, "navigating": null }
+    }
+  }
+]

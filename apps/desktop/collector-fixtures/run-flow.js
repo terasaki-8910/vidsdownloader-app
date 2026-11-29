@@ -1,7 +1,7 @@
 (() => {
   window.__vdlFlowAllowSynthetic = true;
   document.querySelectorAll(".card")[1].querySelector("strong").click();
-  const [step] = window.__vdlFlowRecorder.drain();
+  const { steps: [step] } = window.__vdlFlowRecorder.drain(false);
   const out = document.createElement("pre");
   out.id = "vdl-result";
   out.textContent = JSON.stringify(step);

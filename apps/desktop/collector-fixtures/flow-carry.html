@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Flow carry fixture</title></head>
+<body>
+  <script>
+    // As a previous document of this tab leaves it: two steps it could not hand over, the second
+    // of which loaded this document. `generation` is the recording this page belongs to.
+    const generation = Number(new URLSearchParams(location.search).get("generation") ?? 7);
+    window.__vdlFlowGeneration = generation;
+    const step = (label) => ({
+      pattern: "a.card",
+      label,
+      url: location.href,
+      matchCount: 1,
+      rowIndex: 0,
+      rowCount: 1,
+      pageIndex: 0,
+      navigation: "none"
+    });
+    sessionStorage.setItem("__vdlFlowCarry", JSON.stringify({
+      generation: 7,
+      at: Date.now(),
+      steps: [step("Opened menu"), step("Carried")]
+    }));
+  </script>
+  <script src="/flow-recorder.js"></script>
+  <script src="/run-flow-carry.js"></script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Browser new-window links fixture</title></head>
+<body>
+  <a id="blank" href="/series/12" target="_blank">New window</a>
+  <a id="named" href="/series/13" target="player">Named window</a>
+  <a id="same" href="/series/14">Same view</a>
+  <a id="handled" href="/series/15" target="_blank">Handled by the page</a>
+  <a id="script" href="javascript:void(0)" target="_blank">Script link</a>
+  <a id="download" href="/files/a.zip" target="_blank" download>Download</a>
+  <script>
+    document.querySelector("#handled").addEventListener("click", (event) => event.preventDefault());
+    // Keeps this page: a pressed same-view link would load it away. The script leaves it alone
+    // either way.
+    document.querySelector("#same").addEventListener("click", (event) => event.preventDefault());
+  </script>
+  <script src="/browser-links.js"></script>
+  <script src="/run-browser-links.js"></script>
+</body>
+</html>

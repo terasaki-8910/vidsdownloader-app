@@ -53,8 +53,8 @@ use crate::comments_commands::{
     comments_extract, comments_resolve, file_extract_comments, pick_video_file,
 };
 use crate::flow::{
-    flow_delete, flow_list, flow_record_start, flow_record_stop, flow_rename, flow_replay,
-    flow_replay_cancel, flow_save,
+    flow_delete, flow_list, flow_record_close, flow_record_start, flow_record_status,
+    flow_record_stop, flow_rename, flow_replay, flow_replay_cancel, flow_save,
 };
 use crate::library_commands::{
     library_forget, library_open, library_open_with, library_rename, library_trash,
@@ -254,6 +254,8 @@ pub fn run() {
             method_delete,
             flow_record_start,
             flow_record_stop,
+            flow_record_status,
+            flow_record_close,
             flow_save,
             flow_list,
             flow_rename,
@@ -283,7 +285,15 @@ pub fn run() {
                 responder,
             );
         })
-        .plugin(tauri_plugin_opener::init())
+        // Without its link script: in every webview, remote pages included, it took new-window
+        // links and Ctrl / Shift clicks and asked the app to open them, which a page outside
+        // the app is refused, so they did nothing. The browser view opens those links itself
+        // (browser_links.js); the app's own UI has no such links.
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         // In-app updates: the webview checks, downloads and installs through the updater's

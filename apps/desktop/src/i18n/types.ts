@@ -415,6 +415,8 @@ export interface Translations {
     flowCapped: string;
     flowResults: (count: number) => string;
     flowNoMedia: string;
+    /** A replay result whose page an earlier result already has. */
+    flowDuplicatePage: string;
     flowName: string;
     flowSave: string;
     flowSaved: string;

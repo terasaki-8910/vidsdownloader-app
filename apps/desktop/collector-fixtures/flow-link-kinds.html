@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Flow link kinds fixture</title></head>
+<body>
+  <a id="blank" href="/item/1" target="_blank">New window</a>
+  <a id="prevented" href="/item/2">Prevented</a>
+  <a id="hash" href="#part">Hash</a>
+  <script>
+    // What Tauri's opener plugin script does in every webview, before any page script: it takes
+    // new-window links (and Ctrl / Shift clicks) on window and asks the app to open them, which a
+    // page outside the app is refused. The recorder must not take that for the page's own handling.
+    window.addEventListener("click", (event) => {
+      const anchor = event.composedPath().find((node) => node instanceof Node && node.nodeName === "A");
+      if (anchor && (anchor.target === "_blank" || event.ctrlKey || event.shiftKey)) event.preventDefault();
+    });
+    window.__vdlFlowAllowSynthetic = true;
+    document.querySelector("#prevented").addEventListener("click", (event) => event.preventDefault());
+  </script>
+  <script src="/flow-recorder.js"></script>
+  <script src="/run-flow-link-kinds.js"></script>
+</body>
+</html>

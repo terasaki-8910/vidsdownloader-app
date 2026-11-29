@@ -155,7 +155,6 @@ export function BrowserView({ onOpenSites }: BrowserViewProps) {
   const startCollectRef = useRef<() => Promise<void>>(async () => {});
   const debugCollectApplied = useRef(false);
   const allCheckboxRef = useRef<HTMLInputElement>(null);
-  const mockFlowApplied = useRef(false);
   const [recording, setRecording] = useState(false);
   const [recordedSteps, setRecordedSteps] = useState(0);
   const [flow, setFlow] = useState<Flow | null>(null);
@@ -170,6 +169,10 @@ export function BrowserView({ onOpenSites }: BrowserViewProps) {
   const [flowFromStore, setFlowFromStore] = useState(false);
   const [savedFlowId, setSavedFlowId] = useState<number | null>(null);
   const appliedFlowRequestSeq = useRef<number | null>(null);
+  /** Counts replay runs and the tray's closings, so a run's late answer is not listed elsewhere. */
+  const replayEpoch = useRef(0);
+  /** The run whose progress the tray lists. */
+  const activeReplay = useRef(0);
   const [flowMismatch, setFlowMismatch] = useState<string | null>(null);
   const [replaying, setReplaying] = useState(false);
   const [flowProgress, setFlowProgress] = useState({ done: 0, total: 0 });
@@ -216,8 +219,10 @@ export function BrowserView({ onOpenSites }: BrowserViewProps) {
   const shownItems = filtered ? filtered.shown : (collect?.items ?? []);
   const uploaders = useMemo(() => uploaderCounts(collect?.items ?? [], metaOf), [collect, metaOf]);
   const collectSelectedCount = shownItems.filter((item) => selectedUrls[item.url] !== false).length;
-  const flowSelectableCount = flowResults.filter((item) => item.media !== null).length;
-  const flowSelectedCount = flowResults.filter((item, index) => item.media && selectedFlowResults[index] !== false).length;
+  const flowSelectableCount = flowResults.filter(queueableFlowResult).length;
+  const flowSelectedCount = flowResults.filter(
+    (item, index) => queueableFlowResult(item) && selectedFlowResults[index] !== false,
+  ).length;
   const selectedCount = collectSelectedCount + flowSelectedCount;
   const selectableCount = shownItems.length + flowSelectableCount;
   const allSelected = selectableCount > 0 && selectedCount === selectableCount;
@@ -474,6 +479,36 @@ ${collect.shape}` : null;
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [pickPhase]);
 
+  // Recording and repeating belong to the Browser destination: leaving it ends a recording (its
+  // steps come back as the learned flow on the next visit) and stops a replay, whose results live
+  // only here.
+  // A recording that ended while this view was away is only looked at first and taken once it is
+  // shown, so a view gone again before the answer comes leaves it for the next one.
+  useEffect(() => {
+    let current = true;
+    void ipc.call("flow_record_status", { take: false }).then(
+      (status) => {
+        if (!current) return;
+        if (status.recording) {
+          setRecording(true);
+          setRecordedSteps(status.steps);
+        }
+        if (status.ended) {
+          showRecordedFlow(status.ended);
+          void ipc.call("flow_record_status", { take: true }).catch(() => {});
+        }
+      },
+      (error) => {
+        if (current) setLocalError(errorMessage(error));
+      },
+    );
+    return () => {
+      current = false;
+      void ipc.call("flow_record_close", {}).catch(() => {});
+      void ipc.call("flow_replay_cancel", {}).catch(() => {});
+    };
+  }, []);
+
   useEffect(
     () =>
       ipc.on("flow-record-progress", ({ steps }) => {
@@ -484,8 +519,30 @@ ${collect.shape}` : null;
 
   useEffect(
     () =>
-      ipc.on("flow-progress", (progress) => {
-        setFlowProgress(progress);
+      // The recording ended without 記録を終える (its page closed, a login, another account): what
+      // it recorded is shown as if that had been pressed.
+      ipc.on("flow-record-ended", () => {
+        setRecording(false);
+        ipc.call("flow_record_status", { take: true }).then(
+          (status) => {
+            if (status.ended) showRecordedFlow(status.ended);
+          },
+          (error) => setLocalError(errorMessage(error)),
+        );
+      }),
+    [],
+  );
+
+  useEffect(
+    () =>
+      // Each replay's result is listed as soon as it is done, so a long run can be stopped with
+      // what it has found so far. A run that is no longer this tray's is not listed.
+      ipc.on("flow-progress", ({ done, total, item }) => {
+        if (replayEpoch.current !== activeReplay.current) return;
+        setFlowProgress({ done, total });
+        if (!item) return;
+        setFlowResults((previous) => (previous.length === done - 1 ? [...previous, item] : previous));
+        setSelectedFlowResults((previous) => ({ ...previous, [done - 1]: initiallyChecked(item) }));
       }),
     [],
   );
@@ -513,18 +570,6 @@ ${collect.shape}` : null;
     void startCollectRef.current();
   }, [browser.loading, browser.url]);
 
-  useEffect(() => {
-    const debug = readDebugHash();
-    if (!usesMockIpc || !debug.mockFlow || mockFlowApplied.current) return;
-    mockFlowApplied.current = true;
-    void ipc.call("flow_record_stop", {}).then((recorded) => {
-      setFlow(recorded);
-      setFlowScopes(recorded.steps.map((_, index) => (index === 0 ? "restOfRow" : "this")));
-      setFlowName(defaultFlowName(recorded));
-      setFlowSaved(false);
-      setFlowFromStore(false);
-    });
-  }, []);
   useEffect(() => {
     if (!collectRequest || isLogin || browser.loading || !browser.url) return undefined;
     if (siteHost(browser.url) !== siteHost(collectRequest.url)) return undefined;
@@ -640,14 +685,7 @@ ${collect.shape}` : null;
     try {
       if (recording) {
         const recorded = await ipc.call("flow_record_stop", {});
-        setRecording(false);
-        setFlow(recorded);
-        setFlowScopes(recorded.steps.map(() => "this"));
-        setFlowName(defaultFlowName(recorded));
-        setFlowNameError(null);
-        setFlowSaved(false);
-        setFlowFromStore(false);
-        setFlowMismatch(null);
+        showRecordedFlow(recorded);
       } else {
         await startFlowRecording();
       }
@@ -656,6 +694,23 @@ ${collect.shape}` : null;
       setRecording(false);
       setLocalError(errorMessage(error));
     }
+  }
+
+  /** A finished recording becomes the learned flow; one with no steps leaves nothing to show. */
+  function showRecordedFlow(recorded: Flow) {
+    setRecording(false);
+    if (recorded.steps.length === 0) {
+      setFlow(null);
+      return;
+    }
+    setFlow(recorded);
+    setFlowScopes(recorded.steps.map(() => "this"));
+    setFlowName(defaultFlowName(recorded));
+    setFlowNameError(null);
+    setFlowSaved(false);
+    setFlowFromStore(false);
+    setSavedFlowId(null);
+    setFlowMismatch(null);
   }
 
   async function startFlowRecording() {
@@ -719,20 +774,24 @@ ${collect.shape}` : null;
 
   async function replayFlow() {
     if (!flow || replaying) return;
+    replayEpoch.current += 1;
+    const epoch = replayEpoch.current;
+    activeReplay.current = epoch;
     setReplaying(true);
     setFlowMismatch(null);
     setFlowResults([]);
+    setSelectedFlowResults({});
     setFlowCapped(false);
     setFlowProgress({ done: 0, total: replayCount(flow, flowScopes) });
     try {
       const result = await ipc.call("flow_replay", { flow, scopes: flowScopes });
+      if (epoch !== replayEpoch.current) return;
       setFlowResults(result.results);
       setFlowCapped(result.capped);
-      setSelectedFlowResults(
-        Object.fromEntries(result.results.map((item, index) => [index, item.media !== null])),
-      );
+      setSelectedFlowResults(Object.fromEntries(result.results.map((item, index) => [index, initiallyChecked(item)])));
       setLocalError(null);
     } catch (error) {
+      if (epoch !== replayEpoch.current) return;
       const message = errorMessage(error);
       if (message.startsWith(FLOW_MISMATCH_PREFIX)) {
         setFlowMismatch(message.slice(FLOW_MISMATCH_PREFIX.length));
@@ -741,7 +800,16 @@ ${collect.shape}` : null;
         setLocalError(message);
       }
     } finally {
-      setReplaying(false);
+      if (epoch === replayEpoch.current) setReplaying(false);
+    }
+  }
+
+  /** 止める: the run ends after the replay in progress and keeps what it found. */
+  async function stopReplay() {
+    try {
+      await ipc.call("flow_replay_cancel", {});
+    } catch (error) {
+      setLocalError(errorMessage(error));
     }
   }
 
@@ -831,8 +899,10 @@ ${collect.shape}` : null;
 
   async function closeCollect() {
     try {
+      replayEpoch.current += 1;
       if (collect) await ipc.call("collect_close", {});
       if (replaying) await ipc.call("flow_replay_cancel", {});
+      setReplaying(false);
       setCollect(null);
       latestCollect.current = null;
       pickSelection.current = null;
@@ -927,7 +997,9 @@ ${collect.shape}` : null;
   async function addCollected() {
     if (!settings) return;
     const chosen = shownItems.filter((item) => selectedUrls[item.url] !== false);
-    const chosenFlow = flowResults.filter((item, index) => item.media && selectedFlowResults[index] !== false);
+    const chosenFlow = flowResults.filter(
+      (item, index) => queueableFlowResult(item) && selectedFlowResults[index] !== false,
+    );
     if (chosen.length === 0 && chosenFlow.length === 0) return;
     try {
       if (collect && playedChosen) {
@@ -957,15 +1029,21 @@ ${collect.shape}` : null;
           collect?.ruleId == null ? undefined : { kind: "rule", id: collect.ruleId },
         );
       }
-      if (flow && chosenFlow.length > 0) {
+      const flowMethod = savedFlowId == null ? undefined : ({ kind: "flow", id: savedFlowId } as const);
+      // A replay that ended on a page queues that page like a pasted URL (a series or a playlist
+      // becomes one job per entry); one page checked twice goes once.
+      const flowPages = [...new Set(chosenFlow.flatMap((item) => (item.page ? [item.page] : [])))];
+      if (flowPages.length > 0) await enqueue(flowPages, settings.defaultPreset, flowMethod);
+      const flowMedia = chosenFlow.filter((item) => item.page === null && item.media !== null);
+      if (flow && flowMedia.length > 0) {
         await enqueuePageMedia({
-          items: chosenFlow.map((item) => ({
+          items: flowMedia.map((item) => ({
             mediaUrl: item.media as string,
-            pageUrl: flow.startUrl,
+            pageUrl: item.pageUrl ?? flow.startUrl,
             title: item.replayLabel,
           })),
           preset: settings.defaultPreset,
-          method: savedFlowId == null ? undefined : { kind: "flow", id: savedFlowId },
+          method: flowMethod,
         });
       }
       setAdded(true);
@@ -987,7 +1065,7 @@ ${collect.shape}` : null;
     setSelectedFlowResults((previous) => {
       const next = { ...previous };
       flowResults.forEach((item, index) => {
-        if (item.media) next[index] = checked;
+        if (queueableFlowResult(item)) next[index] = checked;
       });
       return next;
     });
@@ -1476,10 +1554,18 @@ ${collect.shape}` : null;
                             </select>
                           )}
                         </div>
-                        {index + 1 === flow.steps.length && (flow.media || !flowFromStore) && (
-                          <p className={styles.flowMedia} title={flow.media ?? undefined}>
-                            {flow.media ? safeHost(flow.media) : t.browser.flowNoMedia}
+                        {/* The last step's goal: the page its link leads to, or the video seen while recording. */}
+                        {index + 1 === flow.steps.length && step.navigation === "link" && step.href ? (
+                          <p className={styles.flowMedia} title={step.href}>
+                            {pageLabel(step.href)}
                           </p>
+                        ) : (
+                          index + 1 === flow.steps.length &&
+                          (flow.media || !flowFromStore) && (
+                            <p className={styles.flowMedia} title={flow.media ?? undefined}>
+                              {flow.media ? safeHost(flow.media) : t.browser.flowNoMedia}
+                            </p>
+                          )
                         )}
                       </li>
                     );
@@ -1529,6 +1615,11 @@ ${collect.shape}` : null;
                   {(replaying || flowProgress.total > 0) && (
                     <span aria-live="polite">{t.browser.flowProgress(flowProgress.done, flowProgress.total)}</span>
                   )}
+                  {replaying && (
+                    <button type="button" className={styles.textButton} onClick={() => void stopReplay()}>
+                      {t.browser.collectStop}
+                    </button>
+                  )}
                 </div>
                 {flowMismatch && (
                   <div className={styles.flowMismatch} role="alert">
@@ -1564,16 +1655,24 @@ ${collect.shape}` : null;
                       <label>
                         <input
                           type="checkbox"
-                          disabled={!item.media}
-                          checked={Boolean(item.media) && selectedFlowResults[index] !== false}
+                          disabled={!queueableFlowResult(item)}
+                          checked={queueableFlowResult(item) && selectedFlowResults[index] !== false}
                           onChange={(event) =>
                             setSelectedFlowResults((previous) => ({ ...previous, [index]: event.target.checked }))
                           }
                         />
                         <div>
                           <span title={item.replayLabel}>{item.replayLabel}</span>
-                          <p className={styles.adsNote} title={item.media ?? undefined}>
-                            {item.media ? safeHost(item.media) : t.browser.flowNoMedia}
+                          <p className={styles.adsNote} title={item.page ?? item.media ?? undefined}>
+                            {item.mismatch
+                              ? t.browser.flowMismatch(item.mismatch)
+                              : item.page
+                                ? item.duplicate
+                                  ? `${pageLabel(item.page)} · ${t.browser.flowDuplicatePage}`
+                                  : pageLabel(item.page)
+                                : item.media
+                                  ? safeHost(item.media)
+                                  : t.browser.flowNoMedia}
                           </p>
                         </div>
                       </label>
@@ -1767,13 +1866,37 @@ function formatDuration(totalSeconds: number): string {
     : `${minutes}:${tail}`;
 }
 
+/** The most replays one run makes (the Rust side's MAX_REPLAYS). */
+const MAX_REPLAYS = 300;
+
+/** An estimate shown until the run reports its own total (a list read from the live page). */
 function replayCount(flow: Flow, scopes: FlowScope[]): number {
   const total = flow.steps.reduce((count, step, index) => {
     const scope = scopes[index] ?? "this";
     const choices = scope === "allOfKind" ? step.matchCount : scope === "restOfRow" ? step.rowCount - step.rowIndex : 1;
     return count * Math.max(1, choices);
   }, 1);
-  return Math.min(30, total);
+  return Math.min(MAX_REPLAYS, total);
+}
+
+/** A replay result that can be queued: the page it ended on, or the video it found. */
+function queueableFlowResult(item: FlowReplayItem): boolean {
+  return item.mismatch === null && (item.page !== null || item.media !== null);
+}
+
+/** Checked when listed, except a page an earlier result already has. */
+function initiallyChecked(item: FlowReplayItem): boolean {
+  return queueableFlowResult(item) && !item.duplicate;
+}
+
+/** A result page as listed: host and path, without the scheme or a trailing slash. */
+function pageLabel(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.hostname}${parsed.pathname.replace(/\/$/, "")}${parsed.search}`;
+  } catch {
+    return url;
+  }
 }
 
 function defaultFlowName(flow: Flow): string {

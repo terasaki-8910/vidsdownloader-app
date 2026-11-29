@@ -91,6 +91,7 @@ const listeners: { [K in keyof Events]: Set<(payload: Events[K]) => void> } = {
   "collect-pick": new Set(),
   "collect-probe": new Set(),
   "flow-record-progress": new Set(),
+  "flow-record-ended": new Set(),
   "flow-progress": new Set(),
   "sites-updated": new Set(),
   "job-removed": new Set(),
@@ -945,6 +946,9 @@ const MOCK_FLOW: Flow = {
       rowIndex: 1,
       rowCount: 5,
       pageIndex: 1,
+      navigation: "none",
+      href: null,
+      hrefShape: null,
     },
     {
       pattern: "dialog div.modal button.play",
@@ -954,10 +958,62 @@ const MOCK_FLOW: Flow = {
       rowIndex: 0,
       rowCount: 1,
       pageIndex: 0,
+      navigation: "none",
+      href: null,
+      hrefShape: null,
     },
   ],
   media: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8?card=2",
 };
+
+// #mockFlow=pages: a list item, then its series link on the item's page (a flow that ends on a page).
+const MOCK_PAGES_URL = "https://www.nicovideo.jp/user/1234567/mylist/7654321";
+const MOCK_PAGES_FLOW: Flow = {
+  startUrl: MOCK_PAGES_URL,
+  steps: [
+    {
+      pattern: "div.NC-MediaObject.NC-VideoMediaObject.MylistItem div.NC-MediaObject-main a.NC-Link.NC-MediaObject-contents",
+      label: "見本アニメ 第1話 はじまり",
+      url: MOCK_PAGES_URL,
+      matchCount: 6,
+      rowIndex: 0,
+      rowCount: 6,
+      pageIndex: 0,
+      navigation: "link",
+      href: "https://www.nicovideo.jp/watch/so10000001",
+      hrefShape: "www.nicovideo.jp/watch/{id}",
+    },
+    {
+      pattern: "div.pos_relative div.d_flex a.fw_bold",
+      label: "見本アニメ",
+      url: "https://www.nicovideo.jp/watch/so10000001",
+      matchCount: 1,
+      rowIndex: 0,
+      rowCount: 1,
+      pageIndex: 0,
+      navigation: "link",
+      href: "https://www.nicovideo.jp/series/100001",
+      hrefShape: "www.nicovideo.jp/series/{num}",
+    },
+  ],
+  media: null,
+};
+
+/** What each of the six list items of #mockFlow=pages leads to: a series, or nothing (a film). */
+const MOCK_PAGES_RESULTS: { series: number | null; name: string }[] = [
+  { series: 100001, name: "見本アニメ" },
+  { series: 100002, name: "見本アニメ 第2期" },
+  { series: 100001, name: "見本アニメ" },
+  { series: null, name: "劇場版 見本アニメ" },
+  { series: 100003, name: "とても長い名前の見本アニメ ～長い副題がつくと二行に折り返されることを確かめるための名前～" },
+  { series: 100004, name: "見本アニメ OVA" },
+];
+
+let mockRecording = false;
+let mockReplayCancelled = false;
+let mockEndedFlow: Flow | null = readDebugHash().mockFlow
+  ? structuredClone(readDebugHash().mockFlow === "pages" ? MOCK_PAGES_FLOW : MOCK_FLOW)
+  : null;
 
 const NICONICO_RANKING_URL = "https://www.nicovideo.jp/ranking";
 const NICONICO_MYLIST_URL = "https://www.nicovideo.jp/user/1234567/mylist/7654321";
@@ -2787,11 +2843,35 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
     }
 
     case "flow_record_start":
+      mockRecording = true;
+      mockEndedFlow = null;
       emit("flow-record-progress", { steps: 0 });
       return null;
 
-    case "flow_record_stop":
-      return structuredClone(MOCK_FLOW);
+    case "flow_record_stop": {
+      if (mockRecording) {
+        mockRecording = false;
+        return structuredClone(MOCK_FLOW);
+      }
+      const ended = mockEndedFlow;
+      mockEndedFlow = null;
+      if (!ended) throw new Error("no flow recording is open");
+      return structuredClone(ended);
+    }
+
+    case "flow_record_status": {
+      const ended = mockRecording ? null : mockEndedFlow;
+      if ((args as Commands["flow_record_status"]["args"]).take) mockEndedFlow = null;
+      return { recording: mockRecording, steps: 0, ended: structuredClone(ended) };
+    }
+
+    case "flow_record_close":
+      if (mockRecording) {
+        mockRecording = false;
+        mockEndedFlow = structuredClone(MOCK_FLOW);
+        emit("flow-record-ended", { steps: MOCK_FLOW.steps.length });
+      }
+      return null;
 
     case "flow_save": {
       const { name, flow } = args as Commands["flow_save"]["args"];
@@ -2858,24 +2938,50 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
     }
 
     case "flow_replay": {
-      const { scopes } = args as Commands["flow_replay"]["args"];
+      const { flow, scopes } = args as Commands["flow_replay"]["args"];
       const first = scopes[0] ?? "this";
-      const indexes = first === "restOfRow" ? [1, 2, 3, 4] : first === "allOfKind" ? [...Array(10).keys()] : [1];
+      const pages = flow.startUrl === MOCK_PAGES_URL;
+      const count = pages ? MOCK_PAGES_RESULTS.length : 10;
+      const indexes = first === "restOfRow" ? [1, 2, 3, 4] : first === "allOfKind" ? [...Array(count).keys()] : [1];
       const total = indexes.length;
+      mockReplayCancelled = false;
       emit("flow-progress", { done: 0, total });
       const results: FlowReplayResult["results"] = [];
       for (const [done, index] of indexes.entries()) {
-        await delay(250);
-        results.push({
-          replayLabel: `動画 ${index + 1}`,
-          media: `https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8?card=${index + 1}`,
-        });
-        emit("flow-progress", { done: done + 1, total });
+        await delay(pages ? 600 : 250);
+        if (mockReplayCancelled) return { results, capped: false, total, stopped: true };
+        let item: FlowReplayResult["results"][number];
+        if (pages) {
+          const { series, name } = MOCK_PAGES_RESULTS[index];
+          const page = series === null ? null : `https://www.nicovideo.jp/series/${series}`;
+          item = {
+            replayLabel: name,
+            media: null,
+            page,
+            pageUrl: null,
+            mismatch: page === null ? "見本アニメ" : null,
+            duplicate: page !== null && results.some((earlier) => earlier.page === page),
+          };
+        } else {
+          // With #mockFlow=1 the first replay shows a step that no longer matched.
+          const mismatch = readDebugHash().mockFlow && done === 0 ? "再生" : null;
+          item = {
+            replayLabel: `動画 ${index + 1}`,
+            media: mismatch ? null : `https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8?card=${index + 1}`,
+            page: null,
+            pageUrl: mismatch ? null : `${MOCK_FLOW_URL}?card=${index + 1}`,
+            mismatch,
+            duplicate: false,
+          };
+        }
+        results.push(item);
+        emit("flow-progress", { done: done + 1, total, item });
       }
-      return { results, capped: false, total };
+      return { results, capped: false, total, stopped: false };
     }
 
     case "flow_replay_cancel":
+      mockReplayCancelled = true;
       return null;
 
     case "saved_page_list":

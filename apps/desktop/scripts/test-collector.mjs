@@ -30,6 +30,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = join(root, "collector-fixtures");
 const collectorScript = join(root, "src-tauri", "src", "collector.js");
 const flowRecorderScript = join(root, "src-tauri", "src", "flow_recorder.js");
+const flowReplayScript = join(root, "src-tauri", "src", "flow_replay.js");
+const browserLinksScript = join(root, "src-tauri", "src", "browser_links.js");
 
 function findBrowser() {
   const candidates = [
@@ -49,6 +51,8 @@ function serve() {
     let file = null;
     if (path === "/collector.js") file = collectorScript;
     else if (path === "/flow-recorder.js") file = flowRecorderScript;
+    else if (path === "/flow-replay.js") file = flowReplayScript;
+    else if (path === "/browser-links.js") file = browserLinksScript;
     else if (/^\/[\w.-]+\.(html|js)$/.test(path)) file = join(fixtures, path.slice(1));
     if (!file || !existsSync(file)) {
       response.writeHead(404).end();

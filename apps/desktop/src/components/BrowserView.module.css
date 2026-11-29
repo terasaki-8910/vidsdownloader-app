@@ -706,6 +706,8 @@
 
 .flowSteps {
   display: grid;
+  /* The column stays the tray's width: a long goal line is cut with an ellipsis, not widened. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 9px;
   margin: 0;
   padding-left: 22px;

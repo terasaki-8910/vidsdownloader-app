@@ -20,6 +20,8 @@ use crate::state::lock_recover;
 
 const URL_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MEDIA_REDUCE_SETTLE: Duration = Duration::from_millis(300);
+/// In every page of the browser view: a plain press on a new-window link opens it in the view.
+const BROWSER_LINKS_SCRIPT: &str = include_str!("browser_links.js");
 /// The logical size of a source check's hidden page.
 const CHECK_PAGE_WIDTH: f64 = 1280.0;
 const CHECK_PAGE_HEIGHT: f64 = 900.0;
@@ -159,7 +161,7 @@ struct Session {
     loads_finished: u64,
     /// Script installed again whenever the visible page finishes loading. Used by the
     /// prototype flow recorder; it only writes to a page global and exposes no IPC.
-    page_load_script: Option<&'static str>,
+    page_load_script: Option<String>,
 }
 
 impl Default for Session {
@@ -353,7 +355,7 @@ impl BrowserManager {
         execute_in(&webview, script).await
     }
 
-    pub fn set_page_load_script(&self, script: Option<&'static str>) {
+    pub fn set_page_load_script(&self, script: Option<String>) {
         lock_recover(&self.session).page_load_script = script;
     }
 
@@ -615,6 +617,9 @@ impl BrowserManager {
         let event_app = app.clone();
         let builder = WebviewBuilder::new("browser", WebviewUrl::External(about_blank()))
             .data_directory(self.profile_path(profile))
+            // A plain press on a new-window link opens it here (browser_links.js); the window
+            // itself is still refused below, as is every window a page opens by itself.
+            .initialization_script(BROWSER_LINKS_SCRIPT)
             .on_new_window(|url, _features| {
                 if is_extension_url(&url) {
                     return NewWindowResponse::Deny;
@@ -1073,7 +1078,7 @@ impl BrowserManager {
             _ => None,
         };
         let page_load_script = (event == PageLoadEvent::Finished && !is_blank)
-            .then_some(session.page_load_script)
+            .then(|| session.page_load_script.clone())
             .flatten();
         drop(session);
         if let Some(script) = page_load_script
@@ -1148,6 +1153,14 @@ impl BrowserManager {
             .page_open
             .then(|| session.event.url.clone())
             .flatten()
+    }
+
+    pub fn view_generation(&self) -> u64 {
+        lock_recover(&self.session).generation
+    }
+
+    pub fn mode(&self) -> BrowserMode {
+        lock_recover(&self.session).event.mode
     }
 
     fn webview(&self) -> Result<Webview, String> {

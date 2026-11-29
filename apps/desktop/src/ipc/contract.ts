@@ -236,6 +236,8 @@ export interface BrowserState {
   accountId: number | null;
 }
 
+export type FlowNavigation = "none" | "link" | "document";
+
 export interface FlowStep {
   pattern: string;
   label: string;
@@ -246,6 +248,9 @@ export interface FlowStep {
   rowCount: number;
   /** Zero-based position among every element matching the pattern on the page. */
   pageIndex: number;
+  navigation: FlowNavigation;
+  href: string | null;
+  hrefShape: string | null;
 }
 
 export interface Flow {
@@ -306,12 +311,30 @@ export interface CollectMethodRef {
 export interface FlowReplayItem {
   replayLabel: string;
   media: string | null;
+  /**
+   * The page the replay ended on when its last step left its page (a followed link, or the
+   * document a press loaded); queued as a URL, so yt-dlp lists it.
+   */
+  page: string | null;
+  /** The page the replay was on when it ended: the page a found video belongs to. */
+  pageUrl: string | null;
+  mismatch: string | null;
+  /** An earlier result of the run already has this page. */
+  duplicate: boolean;
+}
+
+export interface FlowRecordStatus {
+  recording: boolean;
+  steps: number;
+  ended: Flow | null;
 }
 
 export interface FlowReplayResult {
   results: FlowReplayItem[];
   capped: boolean;
   total: number;
+  /** The run was stopped; `results` holds what finished before. */
+  stopped: boolean;
 }
 
 export interface CollectGroup {
@@ -736,6 +759,9 @@ export interface Commands {
   };
   flow_record_start: { args: Record<string, never>; result: null };
   flow_record_stop: { args: Record<string, never>; result: Flow };
+  /** `take` clears the recording that ended by itself once it is returned. */
+  flow_record_status: { args: { take: boolean }; result: FlowRecordStatus };
+  flow_record_close: { args: Record<string, never>; result: null };
   flow_save: {
     args: { name: string; flow: Flow & { scopes: FlowScope[] } };
     result: SavedFlow;
@@ -813,7 +839,9 @@ export interface Events {
   /** One look-up finished (meta null when it failed), with the progress after it. */
   "collect-probe": CollectProbeResult & CollectProbeProgress;
   "flow-record-progress": { steps: number };
-  "flow-progress": { done: number; total: number };
+  "flow-record-ended": { steps: number };
+  /** A replay finished (`item`), or a run started (`done` 0, no item). */
+  "flow-progress": { done: number; total: number; item?: FlowReplayItem };
   /** The site list changed (sites, accounts or their login status). */
   "sites-updated": Site[];
   /** A job was added or changed; the payload is the whole row. */

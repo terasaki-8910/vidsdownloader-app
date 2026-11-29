@@ -1,0 +1,14 @@
+[
+  {
+    "query": "generation=7",
+    "fields": {
+      "labels": ["Opened menu", "Carried"],
+      "navigation": ["none", "document"],
+      "carryGone": true
+    }
+  },
+  {
+    "query": "generation=6",
+    "fields": { "labels": [], "navigation": [], "carryGone": true }
+  }
+]

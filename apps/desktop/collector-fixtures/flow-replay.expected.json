@@ -1,0 +1,18 @@
+[
+  {
+    "fields": {
+      "followed": "/series/12",
+      "label": "Series 12",
+      "repeatedMismatch": true,
+      "mismatch": true,
+      "staleReady": false,
+      "goneReady": true,
+      "goneRepeatedReady": false,
+      "ambiguousReady": false,
+      "innerFollowed": "/item/6",
+      "innerLabel": "Item 6",
+      "token": "document-4",
+      "path": "/flow-replay.html"
+    }
+  }
+]
