@@ -145,6 +145,34 @@ const SCHEMA_V7: &str = "
     );
 ";
 
+/// Every video the app has saved, by site and video id, kept when its library record is
+/// removed (list cleanup, forgetting a saved video) so a later download of the same video is
+/// still recognized. `url` and `path` are the newest save's. Seeded from the library with
+/// the newest record of each site and video id (`added_at`, then row id, as
+/// `latest_library_item` orders them); rows without a video id cannot be matched and are
+/// left out. A window function picks the newest, so the result does not depend on the order
+/// rows are inserted in.
+const SCHEMA_V8: &str = "
+    CREATE TABLE saved_history (
+        site TEXT NOT NULL,
+        video_id TEXT NOT NULL,
+        url TEXT,
+        path TEXT NOT NULL,
+        saved_at INTEGER NOT NULL,
+        PRIMARY KEY (site, video_id)
+    );
+    INSERT INTO saved_history (site, video_id, url, path, saved_at)
+    SELECT site, video_id, url, path, added_at FROM (
+        SELECT site, video_id, url, path, added_at,
+               ROW_NUMBER() OVER (
+                   PARTITION BY site, video_id ORDER BY added_at DESC, id DESC
+               ) AS newest
+        FROM library_items
+        WHERE site IS NOT NULL AND video_id IS NOT NULL AND video_id <> ''
+    )
+    WHERE newest = 1;
+";
+
 /// Every schema version in order, paired with the SQL that creates it from the
 /// previous one. Add a new `(version, sql)` entry here for the next migration;
 /// never change an entry that has already shipped.
@@ -156,6 +184,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, SCHEMA_V5),
     (6, SCHEMA_V6),
     (7, SCHEMA_V7),
+    (8, SCHEMA_V8),
 ];
 
 /// Apply any migrations this connection is missing, each inside its own

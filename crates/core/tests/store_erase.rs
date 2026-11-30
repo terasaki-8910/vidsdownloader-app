@@ -6,7 +6,9 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::json;
-use vids_core::store::{NewJob, NewLibraryItem, Store, StoreError};
+use vids_core::store::{
+    HistoryOnErase, NewJob, NewLibraryItem, SavedHistoryItem, Store, StoreError,
+};
 use vids_core::types::JobState;
 
 fn new_job(url: &str) -> NewJob {
@@ -68,6 +70,13 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
+fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
 /// Raw bytes of the database file and, when present, its write-ahead log.
 fn raw_files(db: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files = vec![(db.display().to_string(), fs::read(db).unwrap())];
@@ -79,7 +88,8 @@ fn raw_files(db: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
-fn erasing_leaves_no_trace_in_the_database_or_the_wal() {
+fn erasing_from_saved_videos_leaves_no_trace_in_the_database_or_the_wal() {
+    // 保存した動画's own erase (R8-7 A): the saved history entry goes too.
     const MARKER: &str = "zq7TraceMarkerVx41k";
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("vidsdownloader.db");
@@ -147,7 +157,9 @@ fn erasing_leaves_no_trace_in_the_database_or_the_wal() {
         "the marker was never written"
     );
 
-    let erased = store.erase_library_item(item_id).unwrap();
+    let erased = store
+        .erase_library_item(item_id, HistoryOnErase::Forget)
+        .unwrap();
     assert_eq!(erased.job_ids, vec![job, skipped]);
     assert_eq!(erased.path, path);
     assert!(store.checkpoint_truncate().unwrap());
@@ -156,6 +168,119 @@ fn erasing_leaves_no_trace_in_the_database_or_the_wal() {
         assert!(
             !contains(&bytes, MARKER.as_bytes()),
             "{name} still holds the marker"
+        );
+    }
+    assert_eq!(store.saved_history_item("Youtube", "abc123").unwrap(), None);
+    // The other rows are intact.
+    assert!(store.get_library_item(item_id).is_err());
+    assert_eq!(store.library_paths_except(item_id).unwrap().len(), 20);
+}
+
+#[test]
+fn erasing_for_a_downloads_cleanup_keeps_only_the_saved_history() {
+    // Removing Downloads rows (2026-11-30): the saved history keeps a video's url and path
+    // after its library row is erased (so the app still knows it saved the video), and
+    // nothing else of it: not the title, the uploader, the comments file, the jobs or
+    // their options.
+    const MARKER: &str = "zq7TraceMarkerVx41k";
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("vidsdownloader.db");
+    let store = Store::open(&db).unwrap();
+
+    // Unrelated rows share the pages with the erased ones.
+    for index in 0..20 {
+        let other = finished_job(
+            &store,
+            &format!("https://example.test/other/{index}"),
+            JobState::Done,
+            Some(&format!("/videos/other {index}.mp4")),
+        );
+        store
+            .add_library_item(
+                new_item(
+                    &format!("/videos/other {index}.mp4"),
+                    Some(&format!("https://example.test/other/{index}")),
+                    Some(other),
+                ),
+                30,
+            )
+            .unwrap();
+    }
+
+    let url = format!("https://example.test/watch?v={MARKER}");
+    let path = format!("/videos/{MARKER} title.mp4");
+    let job = store
+        .insert_job(
+            NewJob {
+                url: url.clone(),
+                site: Some("Youtube".to_owned()),
+                title: Some(format!("{MARKER} title")),
+                options_json: json!({ "dest_dir": format!("/videos/{MARKER}") }),
+                source_id: None,
+            },
+            100,
+        )
+        .unwrap();
+    store
+        .update_job_state(job, JobState::Probing, None, 101)
+        .unwrap();
+    store
+        .set_job_details(job, &json!({ "title": format!("{MARKER} title") }), 102)
+        .unwrap();
+    store
+        .update_job_state(job, JobState::Downloading, None, 103)
+        .unwrap();
+    store
+        .finish_job_attempt(job, JobState::Done, Some(&path), None, None, None, 104)
+        .unwrap();
+    let mut item = new_item(&path, Some(&url), Some(job));
+    item.title = Some(format!("{MARKER} title"));
+    item.uploader = Some(format!("{MARKER} uploader"));
+    item.comments_path = Some(format!("/videos/{MARKER} title.comments.ass"));
+    let item_id = store.add_library_item(item, 105).unwrap();
+    let skipped = already_saved_job(&store, "https://example.test/short-link", &path);
+
+    // The check below is meaningful only if the marker reached the files.
+    assert!(store.checkpoint_truncate().unwrap());
+    assert!(
+        raw_files(&db)
+            .iter()
+            .any(|(_, bytes)| contains(bytes, MARKER.as_bytes())),
+        "the marker was never written"
+    );
+
+    let erased = store
+        .erase_library_item(item_id, HistoryOnErase::Keep)
+        .unwrap();
+    assert_eq!(erased.job_ids, vec![job, skipped]);
+    assert_eq!(erased.path, path);
+    assert!(store.checkpoint_truncate().unwrap());
+
+    let kept = store
+        .saved_history_item("Youtube", "abc123")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.url.as_deref(), Some(url.as_str()));
+    assert_eq!(kept.path, path);
+    for (index, (name, bytes)) in raw_files(&db).iter().enumerate() {
+        // The database file comes first. Exactly the history row's url and path hold the
+        // marker there (the title, the uploader, the comments file, the jobs and their
+        // options are gone); the emptied write-ahead log holds nothing.
+        let expected = if index == 0 { 2 } else { 0 };
+        assert_eq!(
+            occurrences(bytes, MARKER.as_bytes()),
+            expected,
+            "{name} holds more (or less) of the marker than the history's url and path"
+        );
+        assert_eq!(
+            occurrences(bytes, format!("{MARKER} uploader").as_bytes()),
+            0,
+            "{name} still holds the uploader"
+        );
+        assert_eq!(
+            occurrences(bytes, format!("{MARKER} title.comments").as_bytes()),
+            0,
+            "{name} still holds the comments file"
         );
     }
     // The other rows are intact.
@@ -243,7 +368,9 @@ fn erase_takes_the_jobs_that_point_to_the_item_only() {
         "the check changes nothing"
     );
 
-    let erased = store.erase_library_item(item).unwrap();
+    let erased = store
+        .erase_library_item(item, HistoryOnErase::Forget)
+        .unwrap();
     assert_eq!(erased.job_ids, expected);
     assert_eq!(erased.path, path);
     assert_eq!(erased.comments_path, None);
@@ -278,11 +405,13 @@ fn erase_without_a_url_or_linked_job_deletes_only_the_row() {
         .add_library_item(new_item("/a.mp4", None, None), 30)
         .unwrap();
 
-    let erased = store.erase_library_item(item).unwrap();
+    let erased = store
+        .erase_library_item(item, HistoryOnErase::Forget)
+        .unwrap();
     assert!(erased.job_ids.is_empty());
     assert!(store.get_job(other).is_ok());
     assert!(matches!(
-        store.erase_library_item(item),
+        store.erase_library_item(item, HistoryOnErase::Forget),
         Err(StoreError::NotFound { .. })
     ));
 }
@@ -307,7 +436,7 @@ fn an_unfinished_job_refuses_the_erase_and_nothing_is_deleted() {
         let again = store.insert_job(new_job(url), 40).unwrap();
         store.update_job_state(again, state, None, 41).unwrap();
 
-        let refused = store.erase_library_item(item);
+        let refused = store.erase_library_item(item, HistoryOnErase::Forget);
         assert!(
             matches!(refused, Err(StoreError::JobNotFinished { id, state: found })
                 if id == again && found == state),
@@ -355,6 +484,141 @@ fn rename_updates_the_row_and_the_linked_job() {
     let stored = store.get_job(job).unwrap();
     assert_eq!(stored.output_path.as_deref(), Some("/videos/new.mp4"));
     assert_eq!(stored.updated_at, 50);
+}
+
+/// A saved video the history remembers: its library row, linked job and a job skipped
+/// because the video was already saved.
+fn saved_video(store: &Store) -> (i64, Vec<i64>) {
+    let url = "https://example.test/watch?v=abc123";
+    let path = "/videos/a video.mp4";
+    let job = finished_job(store, url, JobState::Done, Some(path));
+    let item = store
+        .add_library_item(new_item(path, Some(url), Some(job)), 1_700_000_000)
+        .unwrap();
+    let skipped = already_saved_job(store, "https://example.test/short", path);
+    (item, vec![job, skipped])
+}
+
+fn remembered() -> SavedHistoryItem {
+    SavedHistoryItem {
+        url: Some("https://example.test/watch?v=abc123".to_owned()),
+        path: "/videos/a video.mp4".to_owned(),
+        saved_at: 1_700_000_000,
+    }
+}
+
+#[test]
+fn deleting_a_library_item_keeps_the_saved_history() {
+    let store = Store::open_in_memory().unwrap();
+    let (item, _) = saved_video(&store);
+
+    store.delete_library_item(item).unwrap();
+
+    assert_eq!(
+        store.latest_library_item("Youtube", "abc123").unwrap(),
+        None
+    );
+    assert!(!store.has_library_item("Youtube", "abc123").unwrap());
+    assert!(store.has_saved_record("Youtube", "abc123").unwrap());
+    assert_eq!(
+        store.saved_history_item("Youtube", "abc123").unwrap(),
+        Some(remembered())
+    );
+}
+
+#[test]
+fn erasing_an_item_and_its_jobs_keeps_the_saved_history() {
+    let store = Store::open_in_memory().unwrap();
+    let (item, jobs) = saved_video(&store);
+
+    let erased = store
+        .erase_library_item(item, HistoryOnErase::Keep)
+        .unwrap();
+
+    assert_eq!(erased.job_ids, jobs);
+    assert!(matches!(
+        store.get_library_item(item),
+        Err(StoreError::NotFound { .. })
+    ));
+    for job in jobs {
+        assert!(matches!(
+            store.get_job(job),
+            Err(StoreError::NotFound { .. })
+        ));
+    }
+    assert!(!store.has_library_item("Youtube", "abc123").unwrap());
+    assert!(store.has_saved_record("Youtube", "abc123").unwrap());
+    assert_eq!(
+        store.saved_history_item("Youtube", "abc123").unwrap(),
+        Some(remembered())
+    );
+}
+
+#[test]
+fn erasing_an_item_from_saved_videos_forgets_its_saved_history() {
+    let store = Store::open_in_memory().unwrap();
+    let (item, _) = saved_video(&store);
+
+    store
+        .erase_library_item(item, HistoryOnErase::Forget)
+        .unwrap();
+
+    assert!(!store.has_saved_record("Youtube", "abc123").unwrap());
+    assert_eq!(store.saved_history_item("Youtube", "abc123").unwrap(), None);
+}
+
+#[test]
+fn rename_updates_the_saved_history_path_when_it_held_the_old_one() {
+    let store = Store::open_in_memory().unwrap();
+    let id = store
+        .add_library_item(
+            new_item("/videos/old.mp4", Some("https://example.test/v"), None),
+            30,
+        )
+        .unwrap();
+
+    store
+        .rename_library_item(id, "/videos/new.mp4", None, 50)
+        .unwrap();
+
+    assert_eq!(
+        store.saved_history_item("Youtube", "abc123").unwrap(),
+        Some(SavedHistoryItem {
+            url: Some("https://example.test/v".to_owned()),
+            path: "/videos/new.mp4".to_owned(),
+            saved_at: 30,
+        }),
+        "only the path changes"
+    );
+}
+
+#[test]
+fn rename_leaves_a_saved_history_entry_that_holds_another_path() {
+    let store = Store::open_in_memory().unwrap();
+    // Two saves of one video: the history holds the newer file.
+    let older = store
+        .add_library_item(new_item("/videos/old.mp4", None, None), 30)
+        .unwrap();
+    let newer = store
+        .add_library_item(new_item("/videos/new.mp4", None, None), 40)
+        .unwrap();
+    let path = |store: &Store| {
+        store
+            .saved_history_item("Youtube", "abc123")
+            .unwrap()
+            .unwrap()
+            .path
+    };
+
+    store
+        .rename_library_item(older, "/videos/old renamed.mp4", None, 50)
+        .unwrap();
+    assert_eq!(path(&store), "/videos/new.mp4");
+
+    store
+        .rename_library_item(newer, "/videos/new renamed.mp4", None, 60)
+        .unwrap();
+    assert_eq!(path(&store), "/videos/new renamed.mp4");
 }
 
 #[test]

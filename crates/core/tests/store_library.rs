@@ -1,7 +1,7 @@
 //! Library add/search/update behavior: Japanese and ASCII text search, site and
 //! date filters, LIKE wildcard escaping, missing-item handling, and ordering.
 
-use vids_core::store::{LibraryQuery, NewLibraryItem, Store};
+use vids_core::store::{LibraryQuery, NewLibraryItem, SavedHistoryItem, Store};
 
 fn sample_item(path: &str) -> NewLibraryItem {
     NewLibraryItem {
@@ -308,6 +308,169 @@ fn add_library_item_rejects_duplicate_path() {
             .add_library_item(sample_item("/lib/a.mp4"), 2)
             .is_err()
     );
+}
+
+fn history_rows(path: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM saved_history", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn adding_a_video_records_it_as_the_newest_save_in_the_saved_history() {
+    let store = Store::open_in_memory().unwrap();
+    // Library ids run ahead of the history's own row ids, so a wrong id would show.
+    for index in 0..3 {
+        store
+            .add_library_item(sample_item(&format!("/lib/other{index}.mp4")), 1)
+            .unwrap();
+    }
+    assert_eq!(store.saved_history_item("Youtube", "abc123").unwrap(), None);
+
+    let mut first = video_item("/lib/first.mp4", "Youtube", "abc123");
+    first.url = Some("https://example.com/first".to_owned());
+    let id = store.add_library_item(first, 1_000).unwrap();
+    assert_eq!(id, 4);
+    assert_eq!(store.get_library_item(id).unwrap().path, "/lib/first.mp4");
+    assert_eq!(
+        store.saved_history_item("Youtube", "abc123").unwrap(),
+        Some(SavedHistoryItem {
+            url: Some("https://example.com/first".to_owned()),
+            path: "/lib/first.mp4".to_owned(),
+            saved_at: 1_000,
+        })
+    );
+
+    // Saved again: the url, path and time are the new save's, with no second entry.
+    let mut again = video_item("/lib/again.mp4", "Youtube", "abc123");
+    again.url = Some("https://example.com/again".to_owned());
+    store.add_library_item(again, 2_000).unwrap();
+    let entry = store
+        .saved_history_item("Youtube", "abc123")
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.url.as_deref(), Some("https://example.com/again"));
+    assert_eq!(entry.path, "/lib/again.mp4");
+    assert_eq!(entry.saved_at, 2_000);
+
+    // A save without a url takes the new (empty) url too.
+    store
+        .add_library_item(video_item("/lib/third.mp4", "Youtube", "abc123"), 3_000)
+        .unwrap();
+    let entry = store
+        .saved_history_item("Youtube", "abc123")
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.url, None);
+    assert_eq!(entry.path, "/lib/third.mp4");
+
+    // Another site, or another id, is another video.
+    store
+        .add_library_item(video_item("/lib/nico.mp4", "Niconico", "abc123"), 4_000)
+        .unwrap();
+    assert_eq!(
+        store
+            .saved_history_item("Niconico", "abc123")
+            .unwrap()
+            .unwrap()
+            .path,
+        "/lib/nico.mp4"
+    );
+    assert_eq!(
+        store
+            .saved_history_item("Youtube", "abc123")
+            .unwrap()
+            .unwrap()
+            .path,
+        "/lib/third.mp4"
+    );
+    assert_eq!(store.saved_history_item("Youtube", "other").unwrap(), None);
+}
+
+#[test]
+fn an_item_without_a_site_or_a_usable_video_id_is_not_recorded_in_the_saved_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    let store = Store::open(&db).unwrap();
+    let mut no_site = sample_item("/lib/no-site.mp4");
+    no_site.video_id = Some("orphan".to_owned());
+    let mut no_id = sample_item("/lib/no-id.mp4");
+    no_id.site = Some("Youtube".to_owned());
+    store
+        .add_library_item(sample_item("/lib/bare.mp4"), 1)
+        .unwrap();
+    store.add_library_item(no_site, 2).unwrap();
+    store.add_library_item(no_id, 3).unwrap();
+    store
+        .add_library_item(video_item("/lib/empty-id.mp4", "Youtube", ""), 4)
+        .unwrap();
+
+    assert_eq!(history_rows(&db), 0);
+    assert_eq!(store.saved_history_item("Youtube", "").unwrap(), None);
+}
+
+#[test]
+fn a_failed_history_write_leaves_no_library_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    let store = Store::open(&db).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_history BEFORE INSERT ON saved_history
+             BEGIN SELECT RAISE(ABORT, 'history refused'); END;",
+        )
+        .unwrap();
+
+    assert!(
+        store
+            .add_library_item(video_item("/lib/a.mp4", "Youtube", "abc123"), 1)
+            .is_err()
+    );
+    assert!(
+        store.search_library(&all_rows()).unwrap().is_empty(),
+        "the library row went with the failed history write"
+    );
+}
+
+fn all_rows() -> LibraryQuery {
+    LibraryQuery {
+        include_missing: true,
+        ..base_query()
+    }
+}
+
+#[test]
+fn has_saved_record_counts_a_library_row_or_a_history_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    let store = Store::open(&db).unwrap();
+    assert!(!store.has_saved_record("Youtube", "abc123").unwrap());
+
+    let id = store
+        .add_library_item(video_item("/lib/a.mp4", "Youtube", "abc123"), 1)
+        .unwrap();
+    assert!(store.has_saved_record("Youtube", "abc123").unwrap());
+    assert!(!store.has_saved_record("Niconico", "abc123").unwrap());
+    assert!(!store.has_saved_record("Youtube", "other").unwrap());
+
+    // A library row marked missing is still a saved video.
+    store.set_missing(id, true).unwrap();
+    assert!(store.has_saved_record("Youtube", "abc123").unwrap());
+
+    // Only the library row: a database whose history lacks the entry.
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute("DELETE FROM saved_history", []).unwrap();
+    assert!(store.has_saved_record("Youtube", "abc123").unwrap());
+
+    // Only the history entry.
+    store
+        .add_library_item(video_item("/lib/b.mp4", "Youtube", "kept"), 2)
+        .unwrap();
+    raw.execute("DELETE FROM library_items", []).unwrap();
+    assert!(store.has_saved_record("Youtube", "kept").unwrap());
+    assert!(!store.has_saved_record("Youtube", "abc123").unwrap());
 }
 
 fn ids_of(store: &Store, query: &LibraryQuery) -> Vec<i64> {

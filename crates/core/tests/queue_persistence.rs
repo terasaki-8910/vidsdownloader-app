@@ -13,7 +13,7 @@ use vids_core::queue::{
     AlreadySaved, JobContext, JobDetails, JobExecutor, JobFailure, JobId, JobOutcome, JobSink,
     Queue, QueueError, QueueEvent,
 };
-use vids_core::store::{NewJob, NewLibraryItem, Store};
+use vids_core::store::{HistoryOnErase, NewJob, NewLibraryItem, Store};
 use vids_core::types::{ErrorCategory, JobState};
 
 const HANG: Duration = Duration::from_secs(10);
@@ -668,7 +668,9 @@ async fn forget_drops_finished_jobs_and_a_reopened_store_does_not_restore_them()
                 1,
             )
             .unwrap();
-        store.erase_library_item(item).unwrap()
+        store
+            .erase_library_item(item, HistoryOnErase::Forget)
+            .unwrap()
     };
     assert_eq!(erased.job_ids, [done.0 as i64]);
 

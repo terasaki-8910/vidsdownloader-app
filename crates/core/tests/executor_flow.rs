@@ -22,7 +22,7 @@ use vids_core::queue::{
     AlreadySaved, CancelToken, JobFailure, JobId, JobOutcome, ListEntry, Queue, QueueEvent,
 };
 use vids_core::site_probe::{ListVideos, SiteProbeReport, classify};
-use vids_core::store::{LibraryQuery, NewLibraryItem, Store};
+use vids_core::store::{HistoryOnErase, LibraryQuery, NewLibraryItem, Store};
 use vids_core::types::{ErrorCategory, JobState, PATH_MARKER};
 
 const MODE_ENV: &str = "VIDS_EXECUTOR_TEST_MODE";
@@ -1416,6 +1416,20 @@ impl Harness {
             .len()
     }
 
+    /// Erases a video's library record the way removing its Downloads row does, leaving
+    /// only the saved history behind.
+    fn erase_library_record(&self, site: &str, video_id: &str) {
+        let store = self.store.lock().unwrap();
+        let item = store
+            .latest_library_item(site, video_id)
+            .unwrap()
+            .expect("a library record to erase");
+        store
+            .erase_library_item(item.id, HistoryOnErase::Keep)
+            .unwrap();
+        assert_eq!(store.latest_library_item(site, video_id).unwrap(), None);
+    }
+
     /// A queue whose fake yt-dlp and gallery-dl log each invocation, and where the log's
     /// path is returned.
     fn recording_queue(&self, mode: &str) -> (Queue<YtDlpExecutor>, PathBuf) {
@@ -1652,6 +1666,213 @@ async fn force_save_downloads_an_image_post_that_is_already_saved() {
         fs::read_to_string(record).unwrap(),
         "probe\ngallery-metadata\ngallery-download\n"
     );
+}
+
+#[tokio::test]
+async fn a_download_is_recorded_in_the_saved_history() {
+    let harness = Harness::new();
+    let queue = harness.queue("ok");
+    let events = queue.subscribe();
+    let id = queue.enqueue("https://example.test/video", harness.options(false, None));
+    let done = finished(events, id).await;
+
+    let output = done.outcome.unwrap().unwrap().output_path.unwrap();
+    let entry = harness
+        .store
+        .lock()
+        .unwrap()
+        .saved_history_item("Youtube", "YE7VzlLtp-4")
+        .unwrap()
+        .expect("the saved video is in the history");
+    assert_eq!(entry.path, output);
+    assert_eq!(
+        entry.url.as_deref(),
+        Some("https://example.test/watch/YE7VzlLtp-4")
+    );
+    assert!(entry.saved_at > SAVED_AT);
+}
+
+#[tokio::test]
+async fn a_saved_history_entry_alone_skips_without_downloading() {
+    let harness = Harness::new();
+    // The name carries no `[id]`, so only the history can tell this file is the video.
+    let saved = harness.saved_file("kept under another name.mp4");
+    harness.record_in_library("Youtube", "YE7VzlLtp-4", &saved, SAVED_AT);
+    harness.erase_library_record("Youtube", "YE7VzlLtp-4");
+    assert_eq!(harness.library_len(), 0);
+    let (queue, record) = harness.recording_queue("ok");
+    let events = queue.subscribe();
+    let id = queue.enqueue("https://example.test/video", harness.options(false, None));
+    let done = finished(events, id).await;
+
+    assert_eq!(done.state, JobState::Done);
+    let outcome = done.outcome.unwrap().unwrap();
+    assert_eq!(outcome.output_path, None);
+    assert_eq!(outcome.skipped.as_deref(), Some("already saved"));
+    assert_eq!(
+        outcome.already_saved,
+        Some(AlreadySaved {
+            saved_at: Some(SAVED_AT),
+            file_missing: false,
+            path: saved.to_string_lossy().into_owned(),
+        })
+    );
+    assert_eq!(
+        fs::read_to_string(record).unwrap(),
+        "probe\n",
+        "no download process ran"
+    );
+    assert_eq!(harness.library_len(), 0, "nothing new was recorded");
+}
+
+#[tokio::test]
+async fn a_saved_history_entry_whose_file_is_gone_is_reported_missing() {
+    let harness = Harness::new();
+    let gone = harness.downloads().join("moved away.mp4");
+    harness.record_in_library("Youtube", "YE7VzlLtp-4", &gone, SAVED_AT);
+    harness.erase_library_record("Youtube", "YE7VzlLtp-4");
+    let (queue, record) = harness.recording_queue("ok");
+    let events = queue.subscribe();
+    let id = queue.enqueue("https://example.test/video", harness.options(false, None));
+    let done = finished(events, id).await;
+
+    let outcome = done.outcome.unwrap().unwrap();
+    assert_eq!(outcome.skipped.as_deref(), Some("already saved"));
+    assert_eq!(
+        outcome.already_saved,
+        Some(AlreadySaved {
+            saved_at: Some(SAVED_AT),
+            file_missing: true,
+            path: gone.to_string_lossy().into_owned(),
+        })
+    );
+    assert_eq!(fs::read_to_string(record).unwrap(), "probe\n");
+}
+
+#[tokio::test]
+async fn a_saved_history_entry_whose_file_moved_inside_the_folder_is_found() {
+    let harness = Harness::new();
+    let old = harness.downloads().join("old place.mp4");
+    harness.record_in_library("Youtube", "YE7VzlLtp-4", &old, SAVED_AT);
+    harness.erase_library_record("Youtube", "YE7VzlLtp-4");
+    let moved = harness.saved_file("sorted/Big Buck Bunny [YE7VzlLtp-4].mp4");
+    set_modified(&moved, 1_650_000_000);
+    let (queue, record) = harness.recording_queue("ok");
+    let events = queue.subscribe();
+    let id = queue.enqueue("https://example.test/video", harness.options(false, None));
+    let done = finished(events, id).await;
+
+    let outcome = done.outcome.unwrap().unwrap();
+    assert_eq!(
+        outcome.already_saved,
+        Some(AlreadySaved {
+            saved_at: Some(SAVED_AT),
+            file_missing: false,
+            path: moved.to_string_lossy().into_owned(),
+        }),
+        "the history's time, not the file's"
+    );
+    assert_eq!(fs::read_to_string(record).unwrap(), "probe\n");
+}
+
+#[tokio::test]
+async fn a_saved_history_entry_alone_skips_an_image_post() {
+    let harness = Harness::new();
+    let saved = harness.saved_file("some image.jpg");
+    harness.record_in_library("twitter", "2020050253005918661", &saved, SAVED_AT);
+    harness.erase_library_record("twitter", "2020050253005918661");
+    let (queue, record) = harness.recording_queue("gallery");
+    let events = queue.subscribe();
+    let id = queue.enqueue(
+        "https://example.test/image-post",
+        harness.options(false, None),
+    );
+    let done = finished(events, id).await;
+
+    assert_eq!(done.state, JobState::Done, "{:#?}", done.outcome);
+    let outcome = done.outcome.unwrap().unwrap();
+    assert_eq!(outcome.skipped.as_deref(), Some("already saved"));
+    assert_eq!(
+        outcome.already_saved,
+        Some(AlreadySaved {
+            saved_at: Some(SAVED_AT),
+            file_missing: false,
+            path: saved.to_string_lossy().into_owned(),
+        })
+    );
+    assert_eq!(
+        fs::read_to_string(record).unwrap(),
+        "probe\ngallery-metadata\n",
+        "gallery-dl was asked for metadata only"
+    );
+}
+
+#[tokio::test]
+async fn a_filter_that_skips_downloaded_videos_counts_the_saved_history() {
+    let harness = Harness::new();
+    let saved = harness.saved_file("kept under another name.mp4");
+    harness.record_in_library("Niconico", "YE7VzlLtp-4", &saved, SAVED_AT);
+    harness.erase_library_record("Niconico", "YE7VzlLtp-4");
+    // A comments-only job does not stop at the saved-video check, so the filter's own
+    // "already downloaded" decides.
+    let queue = harness.queue("ok-comments-only");
+    let events = queue.subscribe();
+    let filter = Filter {
+        skip_downloaded: true,
+        ..Filter::default()
+    };
+    let mut options: JobOptions =
+        serde_json::from_value(harness.options(false, Some(filter))).unwrap();
+    options.preset = Preset::CommentsOnly;
+    let id = queue.enqueue(
+        "https://www.nicovideo.jp/watch/sm9",
+        serde_json::to_value(options).unwrap(),
+    );
+    let done = finished(events, id).await;
+
+    assert_eq!(done.state, JobState::Done);
+    let outcome = done.outcome.unwrap().unwrap();
+    assert_eq!(outcome.skipped.as_deref(), Some("already downloaded"));
+    assert_eq!(outcome.output_path, None);
+}
+
+#[tokio::test]
+async fn force_save_downloads_a_video_only_the_saved_history_remembers() {
+    let harness = Harness::new();
+    let earlier = harness.saved_file("earlier/kept under another name.mp4");
+    harness.record_in_library("Youtube", "YE7VzlLtp-4", &earlier, SAVED_AT);
+    harness.erase_library_record("Youtube", "YE7VzlLtp-4");
+    let (queue, record) = harness.recording_queue("ok");
+    let events = queue.subscribe();
+    // The filter would skip a video the app remembers; saving again must not be undone
+    // by it.
+    let filter = Filter {
+        skip_downloaded: true,
+        ..Filter::default()
+    };
+    let mut options = harness.options(false, Some(filter));
+    options["force_save"] = json!(true);
+    let id = queue.enqueue("https://example.test/video", options);
+    let done = finished(events, id).await;
+
+    assert_eq!(done.state, JobState::Done);
+    let outcome = done.outcome.unwrap().unwrap();
+    assert_eq!(outcome.skipped, None);
+    assert_eq!(outcome.already_saved, None);
+    let output = outcome.output_path.expect("the video is downloaded again");
+    assert!(Path::new(&output).is_file());
+    assert_ne!(Path::new(&output), earlier);
+    assert_eq!(fs::read_to_string(record).unwrap(), "probe\ndownload\n");
+    assert_eq!(harness.library_len(), 1);
+    let entry = harness
+        .store
+        .lock()
+        .unwrap()
+        .saved_history_item("Youtube", "YE7VzlLtp-4")
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.path, output, "the newest save replaces the entry");
+    assert!(entry.saved_at > SAVED_AT);
 }
 
 #[test]

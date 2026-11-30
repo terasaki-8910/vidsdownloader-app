@@ -326,7 +326,7 @@ impl YtDlpExecutor {
                         .store
                         .lock()
                         .map_err(|_| failure("library store lock is poisoned"))?
-                        .has_library_item(site, video_id)
+                        .has_saved_record(site, video_id)
                         .map_err(|error| failure(format!("could not query library: {error}")))?,
                     _ => false,
                 };
@@ -510,8 +510,10 @@ impl YtDlpExecutor {
     }
 
     /// Whether this video is already saved: the newest library record of `site` and `id`
-    /// (kept even when its file has moved), else a file under `dest_dir` whose name
-    /// carries `[id]`.
+    /// (kept even when its file has moved), else the saved history's entry for them (kept
+    /// after the library record was removed), else a file under `dest_dir` whose name
+    /// carries `[id]`. A library record and a history entry are treated alike: when the
+    /// file they name is gone, the video may still sit elsewhere in the folder.
     async fn already_saved(
         &self,
         site: Option<&str>,
@@ -521,36 +523,45 @@ impl YtDlpExecutor {
         let Some(id) = id else {
             return Ok(None);
         };
+        // The recorded file and when it was saved: from the library, else the history.
         let recorded = match site {
-            Some(site) => self
-                .store
-                .lock()
-                .map_err(|_| failure("library store lock is poisoned"))?
-                .latest_library_item(site, id)
-                .map_err(|error| failure(format!("could not query library: {error}")))?,
+            Some(site) => {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| failure("library store lock is poisoned"))?;
+                let query_error = |error| failure(format!("could not query library: {error}"));
+                match store.latest_library_item(site, id).map_err(query_error)? {
+                    Some(row) => Some((row.path, row.added_at)),
+                    None => store
+                        .saved_history_item(site, id)
+                        .map_err(query_error)?
+                        .map(|entry| (entry.path, entry.saved_at)),
+                }
+            }
             None => None,
         };
         let (id, dest_dir) = (id.to_owned(), dest_dir.to_owned());
         tokio::task::spawn_blocking(move || {
-            if let Some(row) = recorded {
-                if Path::new(&row.path).is_file() {
+            if let Some((path, saved_at)) = recorded {
+                if Path::new(&path).is_file() {
                     return Some(AlreadySaved {
-                        saved_at: Some(row.added_at),
+                        saved_at: Some(saved_at),
                         file_missing: false,
-                        path: row.path,
+                        path,
                     });
                 }
                 // The recorded file is gone; the video may still sit elsewhere in the folder.
                 return Some(match saved::find_saved_file(&dest_dir, &id) {
                     Some((found, _)) => AlreadySaved {
-                        saved_at: Some(row.added_at),
+                        saved_at: Some(saved_at),
                         file_missing: false,
                         path: found.to_string_lossy().into_owned(),
                     },
                     None => AlreadySaved {
-                        saved_at: Some(row.added_at),
+                        saved_at: Some(saved_at),
                         file_missing: true,
-                        path: row.path,
+                        path,
                     },
                 });
             }
@@ -1057,7 +1068,8 @@ impl YtDlpExecutor {
     }
 
     /// The outcome of a job its filter skips, or `None` when the filter lets it through (or
-    /// there is none). "Already downloaded" looks up `site` and `id` in the library.
+    /// there is none). "Already downloaded" looks up `site` and `id` in the library and the
+    /// saved history.
     fn filter_skip(
         &self,
         options: &JobOptions,
@@ -1075,7 +1087,7 @@ impl YtDlpExecutor {
                     .store
                     .lock()
                     .map_err(|_| failure("library store lock is poisoned"))?
-                    .has_library_item(site, id)
+                    .has_saved_record(site, id)
                     .map_err(|error| failure(format!("could not query library: {error}")))?,
                 _ => false,
             };

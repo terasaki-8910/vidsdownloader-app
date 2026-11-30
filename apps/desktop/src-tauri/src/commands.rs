@@ -1657,6 +1657,15 @@ mod tests {
                 .job_id,
             Some(downloading.0 as i64)
         );
+        // The forgotten saved video is still remembered, for the next download of it.
+        let remembered = reopened
+            .saved_history_item("Example", "done")
+            .unwrap()
+            .expect("removing the row keeps the saved history");
+        assert_eq!(remembered.path, saved_file.to_string_lossy());
+        assert_eq!(remembered.url.as_deref(), Some("https://example.test/done"));
+        assert_eq!(remembered.saved_at, 10);
+        assert!(reopened.has_saved_record("Example", "done").unwrap());
     }
 
     fn saved_item(path: &std::path::Path, video_id: &str) -> NewLibraryItem {

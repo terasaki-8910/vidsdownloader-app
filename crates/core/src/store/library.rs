@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params, params_from_iter};
 
 use super::jobs::parse_job_state;
+use super::saved_history::{HistoryOnErase, follow_rename, remember_save};
 use super::{Store, StoreError, require_row};
 
 /// Input for [`Store::add_library_item`]. New items start as not missing.
@@ -232,9 +233,12 @@ impl Store {
         Ok(pairs)
     }
 
-    /// Add a file to the library.
+    /// Add a file to the library. An item with a site and a video id also becomes the
+    /// newest entry of that video in the saved history (which outlives the library row),
+    /// in the same transaction.
     pub fn add_library_item(&self, item: NewLibraryItem, now: i64) -> Result<i64, StoreError> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO library_items \
                 (job_id, site, video_id, url, title, uploader, published_at, \
                  duration_s, path, comments_path, size_bytes, added_at, missing) \
@@ -254,7 +258,13 @@ impl Store {
                 now,
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        // Read before the history write: that insert changes `last_insert_rowid` too.
+        let id = tx.last_insert_rowid();
+        if let (Some(site), Some(video_id)) = (&item.site, &item.video_id) {
+            remember_save(&tx, site, video_id, item.url.as_deref(), &item.path, now)?;
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Fetch one library item by id.
@@ -366,11 +376,16 @@ impl Store {
     /// item's URL that has no library row of its own (so another saved video of the same
     /// multi-video post keeps its job). When any of those jobs has not finished (Done,
     /// Failed or Canceled), nothing is deleted and [`StoreError::JobNotFinished`] is
-    /// returned.
+    /// returned. `history` says whether the video's saved history entry goes too
+    /// ([`HistoryOnErase`]).
     ///
     /// With secure delete on, the deleted content is overwritten in the database; call
     /// [`Store::checkpoint_truncate`] afterwards to clear it from the write-ahead log too.
-    pub fn erase_library_item(&self, id: i64) -> Result<ErasedItem, StoreError> {
+    pub fn erase_library_item(
+        &self,
+        id: i64,
+        history: HistoryOnErase,
+    ) -> Result<ErasedItem, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         let item = self.get_library_item(id)?;
         let jobs = jobs_of_item(&tx, &item)?;
@@ -378,6 +393,14 @@ impl Store {
         tx.execute("DELETE FROM library_items WHERE id = ?1", params![id])?;
         for (job_id, _) in &jobs {
             tx.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])?;
+        }
+        if history == HistoryOnErase::Forget
+            && let (Some(site), Some(video_id)) = (&item.site, &item.video_id)
+        {
+            tx.execute(
+                "DELETE FROM saved_history WHERE site = ?1 AND video_id = ?2",
+                params![site, video_id],
+            )?;
         }
         tx.commit()?;
         Ok(ErasedItem {
@@ -388,8 +411,9 @@ impl Store {
     }
 
     /// Record that a library item's file (and comments file) were renamed: updates the
-    /// item's `path` and `comments_path`, and the linked job's `output_path` when it named
-    /// the old path (a multi-file job keeps the file it names), in one transaction.
+    /// item's `path` and `comments_path`, the linked job's `output_path` when it named
+    /// the old path (a multi-file job keeps the file it names), and the saved history's
+    /// path for the item's video when that held the old path, in one transaction.
     /// Returns the linked job's id when its `output_path` was updated.
     pub fn rename_library_item(
         &self,
@@ -404,6 +428,9 @@ impl Store {
             "UPDATE library_items SET path = ?1, comments_path = ?2 WHERE id = ?3",
             params![new_path, new_comments_path, id],
         )?;
+        if let (Some(site), Some(video_id)) = (&item.site, &item.video_id) {
+            follow_rename(&tx, site, video_id, &item.path, new_path)?;
+        }
         let updated_job = match item.job_id {
             Some(job_id) => {
                 let changed = tx.execute(

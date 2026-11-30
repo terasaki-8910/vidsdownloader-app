@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use vids_core::item_files;
 use vids_core::queue::{JobExecutor, JobId, Queue};
-use vids_core::store::{LibraryItem, Store};
+use vids_core::store::{HistoryOnErase, LibraryItem, Store};
 
 use crate::models::{EraseResult, LibraryRow};
 use crate::state::{AppState, TARGET_OS, lock_recover};
@@ -240,15 +240,17 @@ fn ensure_erasable_in<E: JobExecutor>(
     Ok(())
 }
 
-/// Erases the item's records (library row and jobs) and drops the jobs from the queue;
-/// returns the erased jobs' ids. The caller finishes with [`finish_erasing_job_records`].
+/// Erases the item's records (library row and jobs, and its saved history entry when
+/// `history` says so) and drops the jobs from the queue; returns the erased jobs' ids. The
+/// caller finishes with [`finish_erasing_job_records`].
 fn erase_item_records<E: JobExecutor>(
     store: &Mutex<Store>,
     queue: &Queue<E>,
     id: i64,
+    history: HistoryOnErase,
 ) -> Result<Vec<i64>, String> {
     let erased = lock_recover(store)
-        .erase_library_item(id)
+        .erase_library_item(id, history)
         .map_err(|error| error.to_string())?;
     let job_ids: Vec<JobId> = erased
         .job_ids
@@ -287,7 +289,8 @@ pub(crate) fn forget_library_rows<E: JobExecutor>(
         if ensure_erasable_in(store, queue, id).is_err() {
             continue;
         }
-        match erase_item_records(store, queue, id) {
+        // Removing Downloads rows: the video stays known as saved (2026-11-30).
+        match erase_item_records(store, queue, id, HistoryOnErase::Keep) {
             Ok(job_ids) => {
                 forgotten.rows += 1;
                 forgotten.job_ids.extend(job_ids);
@@ -307,7 +310,8 @@ async fn erase_records(
     id: i64,
     side_files_failed: Vec<String>,
 ) -> Result<EraseResult, String> {
-    let erased_jobs = erase_item_records(&state.store, &state.queue, id)?;
+    // Erased from 保存した動画 itself: no traces, the saved history included (R8-7 A).
+    let erased_jobs = erase_item_records(&state.store, &state.queue, id, HistoryOnErase::Forget)?;
     let checkpointed =
         finish_erasing_job_records(Arc::clone(&state.store), &state.work_dir, &erased_jobs).await;
     let cache_cleared = clear_app_http_cache(app).await;
