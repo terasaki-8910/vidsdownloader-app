@@ -2,7 +2,8 @@
    header and footer. */
 .groups {
   flex: 1;
-  min-height: 0;
+  /* In a tray too short for everything the grid keeps a few rows and the tray scrolls instead. */
+  min-height: 144px;
   overflow: auto;
   padding: 14px 18px 8px;
   display: grid;

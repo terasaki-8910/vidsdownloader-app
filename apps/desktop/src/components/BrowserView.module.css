@@ -414,6 +414,9 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  /* When its parts do not fit (a small window, a long run of results) the tray scrolls and the
+     footer stays in view (see .trayFoot). */
+  overflow-y: auto;
   background: var(--surface);
 }
 
@@ -634,7 +637,8 @@
 
 .adsNote,
 .xNotice,
-.collectError {
+.collectError,
+.flowMismatchNote {
   margin: 0;
   font-size: 12px;
   line-height: 1.55;
@@ -646,7 +650,9 @@
   color: var(--muted);
 }
 
-.collectError {
+/* A replay result the steps no longer fit: nothing of it is queued, so it reads as a miss. */
+.collectError,
+.flowMismatchNote {
   color: var(--danger);
 }
 
@@ -805,15 +811,26 @@
 }
 
 .flowResultSection {
+  /* In a short tray the list gives up height (see .flowFoundList). */
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
   padding: 12px 0 4px;
 }
 
+/* Three results or more keep the heading and as many rows as the tray's other lists (144px). */
+.flowResultSection:has(> .flowFoundList > li:nth-child(3)) {
+  min-height: 190px;
+}
+
 .flowResultSection h3 {
+  flex: none;
   padding: 0 18px;
 }
 
-.flowFoundList {
-  flex: none;
+.flowResultSection .flowFoundList {
+  flex: 0 1 auto;
+  min-height: 0;
   /* Room for a long run (a mylist of 81 series) without scrolling a sliver. */
   max-height: 45vh;
 }
@@ -871,6 +888,11 @@
   padding: 6px 0;
   overflow: auto;
   list-style: none;
+}
+
+/* In a tray too short for everything the list keeps a few rows and the tray scrolls instead. */
+.tray > .foundList {
+  min-height: 144px;
 }
 
 .foundList li {
@@ -988,12 +1010,21 @@
   background: var(--surface);
 }
 
+/* Stays at the tray's bottom edge while the rest scrolls, so the add button is always in reach. */
 .trayFoot {
   flex: none;
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  /* Never taller than the tray (the rule form open in a very short window): it scrolls in itself,
+     the add button at its top. */
+  max-height: 100%;
+  overflow-y: auto;
   display: grid;
   gap: 8px;
   padding: 12px 18px 16px;
   border-top: 1px solid var(--line);
+  background: var(--surface);
 }
 
 .trayFoot > button {

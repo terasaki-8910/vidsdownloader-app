@@ -157,6 +157,8 @@ export function BrowserView({ onOpenSites }: BrowserViewProps) {
   const startCollectRef = useRef<() => Promise<void>>(async () => {});
   const debugCollectApplied = useRef(false);
   const allCheckboxRef = useRef<HTMLInputElement>(null);
+  const trayRef = useRef<HTMLElement>(null);
+  const trayFootRef = useRef<HTMLDivElement>(null);
   const [recording, setRecording] = useState(false);
   const [recordedSteps, setRecordedSteps] = useState(0);
   const [flow, setFlow] = useState<Flow | null>(null);
@@ -231,6 +233,16 @@ export function BrowserView({ onOpenSites }: BrowserViewProps) {
   const flowVideoCount = sumVideos(flowResults);
   /** Result pages whose videos are still being listed. */
   const flowListingLeft = flowResults.filter((item) => item.listing === "pending").length;
+  // The results the steps no longer fit come first, so a long run's misses are seen without
+  // scrolling; the rest keep the run's order. Each row keeps its run index, which its check and
+  // its opened episode list are keyed by. A miss has no page, so 上と同じページ still points up.
+  const flowRows = useMemo(
+    () =>
+      flowResults
+        .map((item, index) => ({ item, index }))
+        .sort((a, b) => Number(b.item.mismatch !== null) - Number(a.item.mismatch !== null) || a.index - b.index),
+    [flowResults],
+  );
   const selectedCount = collectSelectedCount + flowSelectedCount;
   const selectableCount = shownItems.length + flowSelectableCount;
   const allSelected = selectableCount > 0 && selectedCount === selectableCount;
@@ -575,6 +587,19 @@ ${collect.shape}` : null;
     }
   }, [allSelected, selectedCount]);
 
+  // The footer sits over what scrolls under it at the tray's bottom edge: a focused control is
+  // scrolled clear of it, whatever height the footer has (the rule form opens in it).
+  useEffect(() => {
+    const tray = trayRef.current;
+    const foot = trayFootRef.current;
+    if (!tray || !foot) return undefined;
+    const sync = () => tray.style.setProperty("scroll-padding-bottom", `${foot.offsetHeight}px`);
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(foot);
+    return () => observer.disconnect();
+  }, [trayOpen]);
+
   // 集める asked for by the page being opened (the add-site report's "open and collect"): start it
   // once that site's page has loaded and stayed loaded for a moment, as if it had been pressed. A
   // navigation in the meantime restarts the wait; a page of another site never starts it.
@@ -696,6 +721,8 @@ ${collect.shape}` : null;
     if (showWarning) warnedPages.current.add(url);
     setShowXNotice(showWarning);
     try {
+      // The tray lists, counts and queues this page's items only, not an earlier replay's.
+      await endReplayResults();
       await ipc.call("collect_start", { shape: null, maxScrolls: 10 });
       setLocalError(null);
     } catch (error) {
@@ -796,6 +823,15 @@ ${collect.shape}` : null;
 
   async function replayFlow() {
     if (!flow || replaying) return;
+    // The tray lists, counts and queues this run's results only, not an earlier page collect's.
+    if (collect) {
+      try {
+        await endCollectSession();
+      } catch (error) {
+        setLocalError(errorMessage(error));
+        return;
+      }
+    }
     replayEpoch.current += 1;
     const epoch = replayEpoch.current;
     activeReplay.current = epoch;
@@ -825,6 +861,22 @@ ${collect.shape}` : null;
     } finally {
       if (epoch === replayEpoch.current) setReplaying(false);
     }
+  }
+
+  /**
+   * Ends the last replay's results, e.g. when a new page collect starts: a run still going is
+   * cancelled and its late answer is not listed, and what it listed is cleared. The learned flow
+   * stays, so it can be run again.
+   */
+  async function endReplayResults() {
+    replayEpoch.current += 1;
+    if (replaying) await ipc.call("flow_replay_cancel", {});
+    setReplaying(false);
+    setFlowResults([]);
+    setSelectedFlowResults({});
+    setOpenEntries({});
+    setFlowCapped(false);
+    setFlowProgress({ done: 0, total: 0 });
   }
 
   /** 止める: the run ends after the replay in progress and keeps what it found. */
@@ -920,26 +972,34 @@ ${collect.shape}` : null;
     }
   }
 
+  /**
+   * Ends the page collect session, e.g. when a replay starts: its found items, their checks, the
+   * picker and the rule form go, and the page loses its outlines. The learned flow is not touched.
+   */
+  async function endCollectSession() {
+    if (collect) await ipc.call("collect_close", {});
+    setCollect(null);
+    latestCollect.current = null;
+    pickSelection.current = null;
+    lastSentSelection.current = "";
+    endFilterSession();
+    setPickPhase("off");
+    setPickedLink(null);
+    setPickNotFound(false);
+    setSelectedUrls({});
+    setGoneUrls({});
+    setShowRuleForm(false);
+    setShowXNotice(false);
+    setSourceNotice(null);
+    setReloadFindStatus(null);
+  }
+
   async function closeCollect() {
     try {
       replayEpoch.current += 1;
-      if (collect) await ipc.call("collect_close", {});
+      await endCollectSession();
       if (replaying) await ipc.call("flow_replay_cancel", {});
       setReplaying(false);
-      setCollect(null);
-      latestCollect.current = null;
-      pickSelection.current = null;
-      lastSentSelection.current = "";
-      endFilterSession();
-      setPickPhase("off");
-      setPickedLink(null);
-      setPickNotFound(false);
-      setSelectedUrls({});
-      setGoneUrls({});
-      setShowRuleForm(false);
-      setShowXNotice(false);
-      setSourceNotice(null);
-      setReloadFindStatus(null);
       setFlow(null);
       setFlowScopes([]);
       setFlowResults([]);
@@ -1374,7 +1434,7 @@ ${collect.shape}` : null;
         </div>
 
         {trayOpen && (
-          <aside className={styles.tray} aria-label={`${t.browser.foundLabel} ${trayItemCount}`}>
+          <aside ref={trayRef} className={styles.tray} aria-label={`${t.browser.foundLabel} ${trayItemCount}`}>
             <div className={styles.trayHead}>
               <div className={styles.trayTitleRow}>
                 <h2>
@@ -1689,7 +1749,7 @@ ${collect.shape}` : null;
               <section className={styles.flowResultSection} aria-labelledby="flow-results-title">
                 <h3 id="flow-results-title">{t.browser.flowResults(flowVideoCount)}</h3>
                 <ul className={`${styles.foundList} ${styles.flowFoundList}`}>
-                  {flowResults.map((item, index) => {
+                  {flowRows.map(({ item, index }) => {
                     const entries = item.listing === "listed" ? (item.entries ?? []) : [];
                     const open = openEntries[index] === true;
                     return (
@@ -1705,7 +1765,10 @@ ${collect.shape}` : null;
                           />
                           <div>
                             <span title={item.replayLabel}>{item.replayLabel}</span>
-                            <p className={styles.adsNote} title={item.page ?? item.media ?? undefined}>
+                            <p
+                              className={item.mismatch !== null ? styles.flowMismatchNote : styles.adsNote}
+                              title={item.page ?? item.media ?? undefined}
+                            >
                               {flowResultNote(item, t.browser)}
                             </p>
                           </div>
@@ -1800,7 +1863,7 @@ ${collect.shape}` : null;
               </ul>
             ))}
 
-            <div className={styles.trayFoot}>
+            <div ref={trayFootRef} className={styles.trayFoot}>
               <button
                 type="button"
                 className={styles.primary}
