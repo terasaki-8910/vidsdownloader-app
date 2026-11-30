@@ -67,6 +67,11 @@ impl From<vids_core::args::Preset> for Preset {
     }
 }
 
+/// The most downloads that may run at once. Raised from 5 on 2026-11-30: a niconico
+/// download ran at about 3 MB/s each while the 1 Gbps line had room to spare, so more
+/// downloads at once is what makes a long queue finish sooner. Settings lists 1 to this.
+pub const MAX_CONCURRENCY: i64 = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -195,7 +200,7 @@ impl Settings {
         if !Path::new(&self.download_dir).is_absolute() {
             return Err("downloadDir must be an absolute path".to_owned());
         }
-        self.concurrency = self.concurrency.clamp(1, 5);
+        self.concurrency = self.concurrency.clamp(1, MAX_CONCURRENCY);
         // A bad recent list is repaired, never a reason to reject (and so reset) the
         // user's other settings.
         let mut kept: Vec<String> = Vec::new();
@@ -803,7 +808,7 @@ mod tests {
                 .into_owned(),
         );
         settings.concurrency = 99;
-        assert_eq!(settings.validated().unwrap().concurrency, 5);
+        assert_eq!(settings.validated().unwrap().concurrency, MAX_CONCURRENCY);
 
         let mut settings = Settings::defaults(
             std::env::current_dir()

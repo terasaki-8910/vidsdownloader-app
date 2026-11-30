@@ -23,7 +23,7 @@ interface SettingsViewProps {
 }
 
 const PRESETS: Preset[] = ["best", "upTo1080", "upTo720", "compatibilityH264", "audioM4a", "audioMp3"];
-const CONCURRENCIES = [1, 2, 3, 4, 5];
+const CONCURRENCIES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const AUTO_CHECKS: SourceAutoCheck[] = ["off", "hourly", "sixHours", "daily"];
 
 /**
