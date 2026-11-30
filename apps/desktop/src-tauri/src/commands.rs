@@ -904,10 +904,18 @@ pub async fn forward_queue_events(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // More events piled up than the broadcast buffer holds (`EVENT_BUFFER`, 1024,
+                    // in crates/core/src/queue.rs), and the oldest were dropped. A burst like that
+                    // comes from `Queue::remove_finished`, which publishes one `Removed` per row
+                    // while holding the queue lock: when this task is inside `emit_job_row` at that
+                    // moment, it waits for the same lock and cannot drain the channel. (Removing
+                    // 1,512 rows from an idle queue did not lag, 2026-11-30.) A per-row
+                    // `job-updated` cannot take a dropped row away, so the whole queue goes out as
+                    // one event and the webview replaces its list with it.
                     match queue_rows(&queue, &store) {
-                        Ok(rows) => for row in rows {
-                            let _ = app.emit("job-updated", row);
-                        },
+                        Ok(rows) => {
+                            let _ = app.emit("queue-resync", rows);
+                        }
                         Err(error) => eprintln!("could not refresh queue rows: {error}"),
                     }
                     pending.clear();

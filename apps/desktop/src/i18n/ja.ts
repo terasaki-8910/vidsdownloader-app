@@ -51,6 +51,12 @@ export const ja: Translations = {
     stopCount: (count) => `中止（${count} 件）`,
     retryCount: (count) => `再試行（${count} 件）`,
     removeCount: (count) => `一覧から外す（${count} 件）`,
+    removeDoneCount: (count) => `完了したものだけ外す（${count} 件）`,
+    listActions: "一覧の操作",
+    orderAdded: "追加した順に並べる",
+    orderFinishedFirst: "終わったものを上に並べる",
+    removeAllDone: (count) => (count > 0 ? `完了したものを一覧から外す（${count} 件）` : "完了したものを一覧から外す"),
+    retryAllFailed: (count) => (count > 0 ? `失敗したものをすべて再試行（${count} 件）` : "失敗したものをすべて再試行"),
     removeFailed: (total, failed, message) =>
       `${total} 件のうち ${failed} 件は一覧から外せませんでした: ${message}`,
     removedAlongside: (count) => ` ほかの ${count} 件はダウンロードの一覧から外します。`,

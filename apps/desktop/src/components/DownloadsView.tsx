@@ -12,6 +12,7 @@ import { errorMessage } from "../lib/url";
 import { formatCommentDate } from "../lib/format";
 import { readDebugHash } from "../lib/debugHash";
 import { hasSavedFile } from "../lib/jobNote";
+import { orderFinishedFirst } from "../lib/jobOrder";
 import { summarizeJobs } from "../lib/jobStats";
 import { IS_MAC } from "../lib/platform";
 import { getJobSelectionActions, jobCanBeRemoved, jobCanExtractComments, jobIsBusy, type JobSelectionAction } from "../lib/rowAction";
@@ -22,11 +23,14 @@ import { CommentsConflictDialog, type CommentsConflictChoice } from "./CommentsC
 import { EmptyState } from "./EmptyState";
 import { IconButton } from "./IconButton";
 import { QueueRow, type QueueRowHandle } from "./QueueRow";
-import type { MenuEntry } from "./RowMenu";
+import { RowMenu, type MenuEntry, type RowMenuHandle } from "./RowMenu";
 import { SelectionBar } from "./SelectionBar";
 import { ToolsNotice } from "./ToolsNotice";
 import { UrlBar } from "./UrlBar";
 import styles from "./DownloadsView.module.css";
+
+/** How long after a removal command ends the rows that are still listed count as refused. */
+const SETTLE_DELAY_MS = 150;
 
 interface DownloadsViewProps {
   urlFieldRef: RefObject<HTMLTextAreaElement | null>;
@@ -41,7 +45,7 @@ interface DownloadsViewProps {
 export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, onOpenToolsSettings, onLogin, onChooseMedia }: DownloadsViewProps) {
   const t = useT();
   const { jobs, enqueue, cancel, retry, saveAgain } = useJobs();
-  const { settings, chooseDownloadDir, pickDownloadDir } = useSettings();
+  const { settings, updateSettings, chooseDownloadDir, pickDownloadDir } = useSettings();
   const { sources } = useSources();
   const { missing: missingTools, install: installTools } = useTools();
   const [clipboardUrl, setClipboardUrl] = useState<string | null>(null);
@@ -52,16 +56,25 @@ export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, o
   const [savedComments, setSavedComments] = useState<Record<number, number>>({});
   const [commentErrors, setCommentErrors] = useState<Record<number, string>>({});
   const [commentConflicts, setCommentConflicts] = useState<Array<Extract<CommentsExtractionResult, { status: "conflict" }>>>([]);
+  const [, setSettleTick] = useState(0);
   const rowRefs = useRef(new Map<number, QueueRowHandle>());
+  const listMenuRef = useRef<RowMenuHandle>(null);
   /**
-   * Rows being removed and where the first of them sat, so keyboard focus can stay near it. The
-   * queue changes for other reasons meanwhile (progress), so focus moves only once they are gone.
+   * Rows being removed and where the first of them sat on screen, so keyboard focus can stay
+   * near it. The queue changes for other reasons meanwhile (progress), so focus moves only once
+   * they are gone.
    */
   const pendingFocus = useRef<{ index: number; ids: Set<number> } | null>(null);
   const debugApplied = useRef(false);
-  const ids = useMemo(() => jobs.map((job) => job.id), [jobs]);
+  const order = settings?.downloadsOrder ?? "added";
+  /** The rows in the order they are shown; the keyboard, Shift ranges and focus follow it. */
+  const shown = useMemo(() => (order === "finishedFirst" ? orderFinishedFirst(jobs) : jobs), [jobs, order]);
+  // The same array while the ids and their order are the same, so a progress update (a new row
+  // object, the same ids) does not run the selection's sync effect and render the list twice.
+  const idsKey = shown.map((job) => job.id).join(",");
+  const ids = useMemo(() => (idsKey === "" ? [] : idsKey.split(",").map(Number)), [idsKey]);
   const selection = useListSelection(ids);
-  const selectedJobs = useMemo(() => jobs.filter((job) => selection.selected.has(job.id)), [jobs, selection.selected]);
+  const selectedJobs = useMemo(() => shown.filter((job) => selection.selected.has(job.id)), [shown, selection.selected]);
   const words = t.library.trash[IS_MAC ? "mac" : "windows"];
 
   useEffect(() => {
@@ -82,53 +95,61 @@ export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, o
 
   useEffect(() => {
     const pending = pendingFocus.current;
-    if (pending === null || jobs.some((job) => pending.ids.has(job.id))) return;
+    if (pending === null || shown.some((job) => pending.ids.has(job.id))) return;
     pendingFocus.current = null;
-    const job = jobs[Math.min(pending.index, jobs.length - 1)];
+    const job = shown[Math.min(pending.index, shown.length - 1)];
     if (job) {
       selection.act({ type: "set", ids: [job.id], focus: job.id });
       rowRefs.current.get(job.id)?.focus();
       onFocusJob(job.id);
     } else urlFieldRef.current?.focus();
-  }, [jobs, onFocusJob, selection, urlFieldRef]);
+  }, [shown, onFocusJob, selection, urlFieldRef]);
 
   useEffect(() => {
     if (debugApplied.current || jobs.length === 0) return;
     debugApplied.current = true;
     const hash = readDebugHash();
-    const chosen = hash.select?.filter((id) => jobs.some((job) => job.id === id)) ?? [];
+    const present = new Set(jobs.map((job) => job.id));
+    const chosen = hash.selectAll ? [...ids] : (hash.select?.filter((id) => present.has(id)) ?? []);
     if (chosen.length > 0) {
-      selection.act({ type: "set", ids: chosen, focus: chosen[chosen.length - 1] });
-      onFocusJob(chosen[chosen.length - 1]);
+      const focus = hash.selectAll ? chosen[0] : chosen[chosen.length - 1];
+      selection.act({ type: "set", ids: chosen, focus });
+      onFocusJob(focus);
     }
     requestAnimationFrame(() => {
-      if (hash.menu != null && jobs.some((job) => job.id === hash.menu)) rowRefs.current.get(hash.menu)?.openMenu();
-      if (hash.confirmDelete) runDelete(chosen.length > 0 ? jobs.filter((job) => chosen.includes(job.id)) : []);
+      if (hash.menu != null && present.has(hash.menu)) rowRefs.current.get(hash.menu)?.openMenu();
+      if (hash.listMenu) listMenuRef.current?.open();
+      if (hash.confirmDelete) {
+        const chosenIds = new Set(chosen);
+        runDelete(chosen.length > 0 ? jobs.filter((job) => chosenIds.has(job.id)) : []);
+      }
     });
-  }, [jobs, onFocusJob, selection]);
+  }, [jobs, ids, onFocusJob, selection]);
 
   const counts = summarizeJobs(jobs);
-
-  function menuJobs(job: JobRow): JobRow[] {
-    return selection.selected.has(job.id) ? selectedJobs : [job];
-  }
 
   function actionLabel(action: JobSelectionAction, count: number) {
     if (action === "stop") return t.downloads.stopCount(count);
     if (action === "retry") return t.downloads.retryCount(count);
     if (action === "trash") return words.count(count);
+    if (action === "removeDone") return t.downloads.removeDoneCount(count);
     return t.downloads.removeCount(count);
   }
 
-  async function removeRows(targets: JobRow[]) {
+  /**
+   * Removes rows from the list. `followFocus` (row menus, the selection bar, Delete) moves keyboard
+   * focus and the selection to the row that takes the first removed row's place; the list menu's
+   * actions pass false, so focus stays on its button and nothing gets selected.
+   */
+  async function removeRows(targets: JobRow[], followFocus = true) {
     if (targets.length === 0) return;
-    expectRemoved(targets);
+    if (followFocus) expectRemoved(targets);
     try {
       await ipc.call("jobs_remove", { ids: targets.map((job) => job.id) });
     } catch (e) {
       setNotice(t.downloads.removeFailed(targets.length, targets.length, errorMessage(e)));
     }
-    settleRemoved();
+    if (followFocus) settleRemoved();
   }
 
   async function runAction(action: JobSelectionAction, targets: JobRow[]) {
@@ -139,6 +160,7 @@ export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, o
     } else if (action === "trash") {
       setConfirming({ trash: targets, remove: [] });
     } else {
+      // "remove" and "removeDone" differ only in which rows they were given.
       await removeRows(targets);
     }
   }
@@ -178,14 +200,25 @@ export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, o
   }
 
   function expectRemoved(targets: JobRow[]) {
-    const positions = targets.map((target) => jobs.findIndex((job) => job.id === target.id)).filter((index) => index >= 0);
-    pendingFocus.current = positions.length > 0 ? { index: Math.min(...positions), ids: new Set(targets.map((job) => job.id)) } : null;
+    const targetIds = new Set(targets.map((job) => job.id));
+    const first = shown.findIndex((job) => targetIds.has(job.id));
+    pendingFocus.current = first >= 0 ? { index: first, ids: targetIds } : null;
   }
 
-  /** Rows that were refused stay in the list; stop waiting for them once the commands are done. */
+  /**
+   * Rows that were refused stay in the list; stop waiting for them once the commands are done.
+   * JobsContext applies removals up to 50 ms after their events arrive, so this waits a little
+   * longer first: settling at once would let a render in that gap (a progress update) move focus
+   * onto a row that is about to go.
+   */
   function settleRemoved() {
-    const pending = pendingFocus.current;
-    if (pending) pendingFocus.current = { index: pending.index, ids: new Set() };
+    const waiting = pendingFocus.current;
+    if (!waiting) return;
+    setTimeout(() => {
+      if (pendingFocus.current !== waiting) return; // focus has moved already, or another removal began
+      pendingFocus.current = { index: waiting.index, ids: new Set() };
+      setSettleTick((tick) => tick + 1); // render once more, so the focus effect looks again
+    }, SETTLE_DELAY_MS);
   }
 
   function copyUrl(job: JobRow) {
@@ -287,25 +320,39 @@ export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, o
     return entries;
   }
 
-  function menuEntries(job: JobRow): MenuEntry[] {
-    const targets = menuJobs(job);
-    if (targets.length < 2) return singleMenuEntries(job);
-    const actions = getJobSelectionActions(targets);
+  /** The menu of every selected row (two or more): built once per render and shared by all of them. */
+  function multiMenuEntries(): MenuEntry[] {
     const entries: MenuEntry[] = [];
-    const commentJobs = targets.filter(jobCanExtractComments);
-    if (commentJobs.length > 0) {
-      entries.push({ kind: "item", label: t.library.extractCommentsCount(commentJobs.length), onSelect: () => void extractComments(commentJobs) });
+    if (selectedCommentJobs.length > 0) {
+      entries.push({ kind: "item", label: t.library.extractCommentsCount(selectedCommentJobs.length), onSelect: () => void extractComments(selectedCommentJobs) });
       entries.push({ kind: "separator" });
     }
-    const hasUpperActions = actions.some((group) => group.action === "stop" || group.action === "retry");
+    const hasUpperActions = selectionActions.some((group) => group.action === "stop" || group.action === "retry");
     let lowerActionsStarted = false;
-    for (const group of actions) {
-      const lower = group.action === "trash" || group.action === "remove";
+    for (const group of selectionActions) {
+      const lower = group.action === "trash" || group.action === "remove" || group.action === "removeDone";
       if (lower && hasUpperActions && !lowerActionsStarted) entries.push({ kind: "separator" });
       if (lower) lowerActionsStarted = true;
       entries.push({ kind: "item", label: actionLabel(group.action, group.jobs.length), danger: group.danger, onSelect: () => void runAction(group.action, group.jobs) });
     }
     return entries;
+  }
+
+  function menuEntries(job: JobRow): MenuEntry[] {
+    return multiEntries && selection.selected.has(job.id) ? multiEntries : singleMenuEntries(job);
+  }
+
+  /** The "..." menu at the right end of the head: the order, and actions on every row of a kind. */
+  function listMenuEntries(): MenuEntry[] {
+    const doneRows = jobs.filter((job) => job.state === "Done");
+    const failedRows = jobs.filter((job) => job.state === "Failed");
+    return [
+      { kind: "radio", label: t.downloads.orderAdded, checked: order === "added", onSelect: () => updateSettings({ downloadsOrder: "added" }) },
+      { kind: "radio", label: t.downloads.orderFinishedFirst, checked: order === "finishedFirst", onSelect: () => updateSettings({ downloadsOrder: "finishedFirst" }) },
+      { kind: "separator" },
+      { kind: "item", label: t.downloads.removeAllDone(doneRows.length), disabled: doneRows.length === 0, onSelect: () => void removeRows(doneRows, false) },
+      { kind: "item", label: t.downloads.retryAllFailed(failedRows.length), disabled: failedRows.length === 0, onSelect: () => void runAction("retry", failedRows) },
+    ];
   }
 
   function handleRowKeyDown(e: KeyboardEvent<HTMLDivElement>, job: JobRow) {
@@ -355,17 +402,25 @@ export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, o
     }
   }
 
-  const headerActions = selectedJobs.length >= 2
-    ? getJobSelectionActions(selectedJobs).filter((group) => group.action === "trash" || group.action === "remove")
-    : [];
-  const selectedCommentJobs = selectedJobs.filter(jobCanExtractComments);
+  const selectionBarShown = selectedJobs.length >= 2;
+  const selectionActions = selectionBarShown ? getJobSelectionActions(selectedJobs) : [];
+  // "removeDone" stays in the right-click menu only: next to the comments, trash and remove buttons
+  // it would push the bar past a narrow window's edge.
+  const headerActions = selectionActions.filter((group) => group.action === "trash" || group.action === "remove");
+  const selectedCommentJobs = selectionBarShown ? selectedJobs.filter(jobCanExtractComments) : [];
+  const multiEntries = selectionBarShown ? multiMenuEntries() : null;
 
   return (
     <section className={styles.downloads}>
       <div className={styles.head}>
-        {selectedJobs.length >= 2
+        {selectionBarShown
           ? <SelectionBar summary={t.common.selected(selectedJobs.length)} clearLabel={t.common.clearSelection} actions={[...(selectedCommentJobs.length > 0 ? [{ label: t.library.extractCommentsCount(selectedCommentJobs.length), onClick: () => void extractComments(selectedCommentJobs) }] : []), ...headerActions.map((group) => ({ label: actionLabel(group.action, group.jobs.length), danger: group.danger, onClick: () => void runAction(group.action, group.jobs) }))]} onClear={() => selection.act({ type: "clear" })} />
           : <><h1>{t.downloads.title}</h1><div className={styles.summary}>{t.downloads.summary(counts)}</div></>}
+        {!selectionBarShown && jobs.length > 0 && (
+          <div className={styles.listMenu}>
+            <RowMenu ref={listMenuRef} label={t.downloads.listActions} entries={listMenuEntries()} buttonTabIndex={0} onReturnFocus={() => listMenuRef.current?.focus()} />
+          </div>
+        )}
       </div>
       <UrlBar textareaRef={urlFieldRef} defaultPreset={settings?.defaultPreset ?? "best"} downloadDir={settings?.downloadDir ?? ""} recentDownloadDirs={settings?.recentDownloadDirs ?? []} onAdd={(urls, preset) => void enqueue(urls, preset)} onChooseDownloadDir={chooseDownloadDir} onPickDownloadDir={() => void pickDownloadDir()} />
       {clipboardUrl && <ClipboardBanner url={clipboardUrl} onAdd={() => { void enqueue([clipboardUrl], settings?.defaultPreset ?? "best"); setDismissedUrls((prev) => new Set(prev).add(clipboardUrl)); setClipboardUrl(null); }} onDismiss={() => { setDismissedUrls((prev) => new Set(prev).add(clipboardUrl)); setClipboardUrl(null); }} />}
@@ -374,7 +429,7 @@ export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, o
       {jobs.length === 0 ? <EmptyState icon={<Inbox size={32} />} title={t.downloads.emptyTitle} body={t.downloads.emptyBody} /> : (
         <div className={styles.listArea}>
           <ul className={styles.list} role="grid" aria-multiselectable="true" aria-label={t.downloads.title}>
-            {jobs.map((job) => (
+            {shown.map((job) => (
               <li key={job.id} role="presentation">
                 <QueueRow
                   rowRef={(handle) => {

@@ -44,7 +44,7 @@ export function jobCanExtractComments(job: JobRow): boolean {
   return job.state === "Done" && job.libraryId != null && Boolean(job.outputPath) && isCommentsSite(job.details?.site);
 }
 
-export type JobSelectionAction = "stop" | "retry" | "trash" | "remove";
+export type JobSelectionAction = "stop" | "retry" | "trash" | "remove" | "removeDone";
 
 export interface JobSelectionActionGroup {
   action: JobSelectionAction;
@@ -55,13 +55,19 @@ export interface JobSelectionActionGroup {
 /**
  * The multi-row actions and their exact targets. DownloadsView uses this one result for
  * both the selection bar and the multi-row menu, so their counts cannot drift apart.
+ * Groups come in the order stop, retry, trash, remove, removeDone. "removeDone" (remove only the
+ * Done rows) is offered only when the selection also holds removable rows that are not Done;
+ * otherwise it would do the same as "remove".
  */
 export function getJobSelectionActions(jobs: readonly JobRow[]): JobSelectionActionGroup[] {
+  const removable = jobs.filter((job) => !BUSY_STATES.includes(job.state));
+  const done = jobs.filter((job) => job.state === "Done");
   const groups: JobSelectionActionGroup[] = [
     { action: "stop", jobs: jobs.filter((job) => BUSY_STATES.includes(job.state)) },
     { action: "retry", jobs: jobs.filter((job) => job.state === "Failed" || job.state === "Canceled") },
     { action: "trash", jobs: jobs.filter((job) => job.state === "Done" && job.libraryId != null), danger: true },
-    { action: "remove", jobs: jobs.filter((job) => !BUSY_STATES.includes(job.state)) },
+    { action: "remove", jobs: removable },
+    { action: "removeDone", jobs: done.length < removable.length ? done : [] },
   ];
   return groups.filter((group) => group.jobs.length > 0);
 }

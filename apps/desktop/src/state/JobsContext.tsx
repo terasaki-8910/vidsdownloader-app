@@ -49,6 +49,8 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     const earlyRows = new Map<number, JobRow>();
     // Likewise a removal that arrives before the snapshot: the snapshot may still list it.
     const removedEarly = new Set<number>();
+    // A "queue-resync" is a newer snapshot than the one still on its way (if it is).
+    let resynced = false;
 
     const unsubscribe = ipc.on("job-updated", (row) => {
       if (!snapshotLoaded) earlyRows.set(row.id, row);
@@ -61,22 +63,48 @@ export function JobsProvider({ children }: { children: ReactNode }) {
       });
     });
 
-    // A saved item's records were erased: its queue row is gone for good.
+    // A row left the queue for good. Removing a thousand rows sends a thousand of these within a
+    // moment, so the ids are collected and applied together: one filter of the list and one of
+    // the presets per flush, 50 ms after the first id of a burst (one timer at a time).
+    const removedIds = new Set<number>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    function flushRemoved() {
+      flushTimer = null;
+      if (removedIds.size === 0) return;
+      const gone = new Set(removedIds);
+      removedIds.clear();
+      setJobs((prev) => prev.filter((j) => !gone.has(j.id)));
+      setPresetByJobId((prev) => {
+        if (![...gone].some((id) => id in prev)) return prev;
+        const next = { ...prev };
+        for (const id of gone) delete next[id];
+        return next;
+      });
+    }
+
     const unsubscribeRemoved = ipc.on("job-removed", ({ id }) => {
+      // The bookkeeping for the snapshot stays immediate.
       if (!snapshotLoaded) {
         earlyRows.delete(id);
         removedEarly.add(id);
       }
-      setJobs((prev) => prev.filter((j) => j.id !== id));
-      setPresetByJobId((prev) => {
-        if (!(id in prev)) return prev;
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
+      removedIds.add(id);
+      flushTimer ??= setTimeout(flushRemoved, 50);
+    });
+
+    // The backend's event bridge fell behind and lost events (e.g. a large removal while it was
+    // busy with a progress update), so the whole queue replaces the list, as a loaded snapshot.
+    const unsubscribeResync = ipc.on("queue-resync", (rows) => {
+      snapshotLoaded = true;
+      resynced = true;
+      earlyRows.clear();
+      removedEarly.clear();
+      setJobs(rows);
     });
 
     void ipc.call("queue_snapshot", {}).then((snapshot) => {
+      if (resynced) return; // a resync arrived first; it is newer than this snapshot
       snapshotLoaded = true;
       const kept = snapshot.filter((row) => !removedEarly.has(row.id));
       const merged = kept.map((row) => earlyRows.get(row.id) ?? row);
@@ -90,6 +118,8 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     return () => {
       unsubscribe();
       unsubscribeRemoved();
+      unsubscribeResync();
+      if (flushTimer !== null) clearTimeout(flushTimer);
     };
   }, []);
 

@@ -19,8 +19,12 @@
 // #view=browser&mockSaved=1 seeds three saved pages: the "saved pages" list above the sites on the
 // start page, and, with #mockUrl=<the URL of one of them> (through encodeURIComponent), the toolbar's
 // filled star. List
-// screenshots can use #select=<id>,<id>, then #menu=<id> and #confirm=delete. This is
-// not app routing -- real navigation is plain React state. Collect-method screenshots use
+// screenshots can use #select=<id>,<id> (in Downloads also #select=all: every row), then #menu=<id>
+// and #confirm=delete; #listMenu=1 opens the Downloads list menu (the "..." at the right end of the
+// head) once after load. For the mock backend, #mockQueue=big replaces the seeded queue with 1,510
+// rows shaped like a long real list (ids 1-1510 in queue order: 1,429 done, 1 failed, 1 ready, 2
+// failed, 27 done, 4 downloading, 46 queued), to try the list menu, the sort order and bulk removal.
+// This is not app routing -- real navigation is plain React state. Collect-method screenshots use
 // #view=methods, #mockCollectMethods=empty, #methodsMenu=<kind>-<id>, and
 // #methodsDialog=<kind>-<id>. Read once on mount.
 import type { Language, Theme } from "../ipc/contract";
@@ -38,8 +42,17 @@ export interface DebugHashState {
   detailJob?: number;
   /** Selects these ids in the currently shown list, focusing the last one. */
   select?: number[];
+  /** Downloads only: #select=all selects every row. */
+  selectAll?: boolean;
   /** Opens this row's menu under its ellipsis button after debug selection is applied. */
   menu?: number;
+  /** Downloads only: opens the list menu at the right end of the head once after load. */
+  listMenu?: boolean;
+  /**
+   * Mock backend only: "big" replaces the seeded queue with 1,510 rows shaped like a long real
+   * list (see the list at the top of this file).
+   */
+  mockQueue?: "big";
   /** Runs the selection's Delete shortcut after debug selection is applied. */
   confirmDelete?: boolean;
   /** Forces the clipboard banner open without needing a real window-focus
@@ -170,8 +183,11 @@ export function readDebugHash(): DebugHashState {
 
   const select = params.get("select");
   if (select && /^\d+(,\d+)*$/.test(select)) state.select = select.split(",").map(Number);
+  else if (select === "all") state.selectAll = true;
   const menu = params.get("menu");
   if (menu && /^\d+$/.test(menu)) state.menu = Number(menu);
+  if (params.get("listMenu") === "1") state.listMenu = true;
+  if (params.get("mockQueue") === "big") state.mockQueue = "big";
   if (params.get("confirm") === "delete") state.confirmDelete = true;
 
   if (params.get("forceClipboardBanner") === "1") state.forceClipboardBanner = true;

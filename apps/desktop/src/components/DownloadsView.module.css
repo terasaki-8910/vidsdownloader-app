@@ -18,6 +18,12 @@
   min-height: 68px;
 }
 
+/* The list menu's "..." button sits at the right end of the head; nothing else moves. */
+.listMenu {
+  margin-left: auto;
+  flex: none;
+}
+
 .head h1 {
   margin: 0;
   font-size: 20px;

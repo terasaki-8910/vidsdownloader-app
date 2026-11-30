@@ -177,7 +177,7 @@ export function QueueRow({
     >
       <div className={styles.content} role="gridcell">
         <div className={styles.thumb}>
-          {job.details?.thumbnailUrl ? <img src={job.details.thumbnailUrl} alt="" /> : <Play size={20} aria-hidden />}
+          {job.details?.thumbnailUrl ? <img src={job.details.thumbnailUrl} alt="" loading="lazy" decoding="async" /> : <Play size={20} aria-hidden />}
           {job.details?.durationS != null && <span className={styles.dur}>{formatClockDuration(job.details.durationS)}</span>}
         </div>
         <div className={styles.body}>

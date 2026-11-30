@@ -128,6 +128,8 @@ export type Theme = "system" | "light" | "dark";
 /** How often sources are checked for new items while the app is open. */
 export type SourceAutoCheck = "off" | "hourly" | "sixHours" | "daily";
 export type Language = "ja" | "en";
+/** The order of the Downloads list; see `Settings.downloadsOrder`. */
+export type DownloadsOrder = "added" | "finishedFirst";
 
 /**
  * Which desktop notifications are shown; all on by default. `enabled: false` silences every
@@ -174,6 +176,12 @@ export interface Settings {
    * (a newer one is offered). null until one is skipped.
    */
   skippedUpdateVersion: string | null;
+  /**
+   * The order of the Downloads list (its list menu). "added": the queue order, oldest first.
+   * "finishedFirst": failed, canceled and done rows first, then the running ones, then the
+   * waiting ones. Only the list on screen changes; the queue keeps its order.
+   */
+  downloadsOrder: DownloadsOrder;
 }
 
 export type LoginMethod =
@@ -862,6 +870,12 @@ export interface Events {
   "job-updated": JobRow;
   /** A job left the queue (its saved item's records were erased). */
   "job-removed": { id: number };
+  /**
+   * The event bridge fell behind (more than 1,024 queue events piled up, e.g. a large removal
+   * while the bridge was busy with a progress update), so some "job-updated" / "job-removed"
+   * events were lost. The payload is the whole queue in queue order; it replaces the list.
+   */
+  "queue-resync": JobRow[];
   /** Saved items were renamed or erased; open library views reload. No payload. */
   "library-updated": null;
   "tools-progress": ToolProgress;

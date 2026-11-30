@@ -96,6 +96,7 @@ const listeners: { [K in keyof Events]: Set<(payload: Events[K]) => void> } = {
   "flow-listed": new Set(),
   "sites-updated": new Set(),
   "job-removed": new Set(),
+  "queue-resync": new Set(),
   "library-updated": new Set(),
   "source-updated": new Set(),
   "source-removed": new Set(),
@@ -134,6 +135,7 @@ let settings: Settings = {
   sourceAutoCheck: "off",
   notify: { enabled: true, done: true, failed: true, found: true },
   skippedUpdateVersion: MOCK_UPDATE === "skipped" ? "0.2.0" : null,
+  downloadsOrder: "added",
 };
 
 // ---------------------------------------------------------------------------
@@ -494,6 +496,87 @@ seedJob({
   skipped: null,
 });
 
+/** #mockQueue=big: a long list shaped like a real one (see seedBigQueue); nothing in it moves. */
+const BIG_QUEUE = readDebugHash().mockQueue === "big";
+
+/**
+ * Replaces the seeded rows with 1,510 rows in queue order, the shape of a real long list:
+ * ids 1-1429 Done, 1430 Failed, 1431 Ready, 1432-1433 Failed, 1434-1460 Done, 1461-1464
+ * Downloading, 1465-1510 Queued. That is 1,456 Done (about one in five an already-saved skip
+ * with no file; the rest have a file), 3 Failed and 51 rows that are active or waiting.
+ */
+function seedBigQueue(): void {
+  jobs.clear();
+  const series = ["星降る町のアリス", "放課後ロケット部", "異世界の台所", "月曜日の探偵", "海辺のカフェ・ルナ"];
+  const plan: JobState[] = [
+    ...Array<JobState>(1429).fill("Done"),
+    "Failed",
+    "Ready",
+    "Failed",
+    "Failed",
+    ...Array<JobState>(27).fill("Done"),
+    ...Array<JobState>(4).fill("Downloading"),
+    ...Array<JobState>(46).fill("Queued"),
+  ];
+  const downloadingProgress = [0.64, 0.31, 0.88, null];
+  let downloading = 0;
+  plan.forEach((state, index) => {
+    const id = index + 1;
+    const name = series[index % series.length];
+    const episode = Math.floor(index / series.length) + 1;
+    const title = `${name} 第${episode}話`;
+    const videoId = `so${43000000 + index * 7}`;
+    const base = {
+      id,
+      url: `https://www.nicovideo.jp/watch/${videoId}`,
+      state,
+      attempt: state === "Queued" || state === "Ready" ? 0 : 1,
+      progress: null as number | null,
+      speedBytesPerS: null as number | null,
+      etaS: null as number | null,
+      error: null as JobRow["error"],
+      details: details({
+        title,
+        uploader: name,
+        site: "ニコニコ動画",
+        publishedAt: utc(2026, 1 + (index % 11), 1 + (index % 27), 18, 0),
+        durationS: 1420,
+      }),
+      outputPath: null as string | null,
+      skipped: null as string | null,
+    };
+    if (state === "Done") {
+      const path = `${SAMPLE_DOWNLOAD_DIR}\\${name}\\${title} [${videoId}].mp4`;
+      if (index % 5 === 4) {
+        seedJob({
+          ...base,
+          skipped: "already saved",
+          alreadySaved: { savedAt: local(2026, 11, 2, 21, 14), fileMissing: false, path },
+        });
+      } else {
+        seedJob({ ...base, progress: 1, outputPath: path });
+      }
+    } else if (state === "Failed") {
+      seedJob({
+        ...base,
+        error: { category: "Unavailable", message: `ERROR: [niconico] ${videoId}: This video is no longer available` },
+      });
+    } else if (state === "Downloading") {
+      seedJob({
+        ...base,
+        progress: downloadingProgress[downloading++ % downloadingProgress.length],
+        speedBytesPerS: 4.8 * 1024 * 1024,
+        etaS: 21,
+      });
+    } else {
+      seedJob(base);
+    }
+  });
+  nextJobId = plan.length + 1;
+}
+
+if (BIG_QUEUE) seedBigQueue();
+
 function update(id: number, patch: Partial<JobRow>): void {
   const current = jobs.get(id);
   if (!current) return;
@@ -640,7 +723,9 @@ async function runPageImagesJob(id: number, args: Commands["enqueue_page_images"
   update(id, { state: "Done", progress: 1, outputPath: paths[0] ?? null, skipped: null, libraryId: rows[0]?.id ?? null });
 }
 
-if (MOCK_UPDATE === "busy" || MOCK_UPDATE === "draining") {
+if (BIG_QUEUE) {
+  // The long list stays as seeded: no row moves.
+} else if (MOCK_UPDATE === "busy" || MOCK_UPDATE === "draining") {
   // Exactly two downloads run (jobs 1 and 7) and the queued job 4 waits; none of them moves on.
   // "draining" finishes them after about 6 s, so the queue goes idle.
   finishDownload(2);

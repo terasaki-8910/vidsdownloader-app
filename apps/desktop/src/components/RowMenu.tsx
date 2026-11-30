@@ -8,7 +8,7 @@
 // The popover is positioned against the window (position: fixed) so a scrolling list or a
 // short one never clips it; it opens upward near the bottom of the window and closes when
 // the page scrolls or resizes.
-import { Ellipsis } from "lucide-react";
+import { Check, Ellipsis } from "lucide-react";
 import {
   useEffect,
   useId,
@@ -25,8 +25,13 @@ import folderStyles from "./FolderMenu.module.css";
 import iconStyles from "./IconButton.module.css";
 import styles from "./RowMenu.module.css";
 
+/**
+ * A menu with at least one "radio" entry gives every item a leading 16 px mark column (the same
+ * grid as FolderMenu's items), so the labels line up; the checked radio shows a check mark there.
+ */
 export type MenuEntry =
   | { kind: "item"; label: string; hint?: string; disabled?: boolean; danger?: boolean; onSelect: () => void }
+  | { kind: "radio"; label: string; checked: boolean; onSelect: () => void }
   | { kind: "separator" };
 
 /** What the owner can ask of the menu button. */
@@ -79,6 +84,7 @@ export function RowMenu({
   const focusTarget = useRef<"first" | "last">("first");
   const pointer = useRef<{ x: number; y: number } | null>(null);
   const openedFrom = useRef<"button" | "row">("button");
+  const hasMarks = entries.some((entry) => entry.kind === "radio");
 
   useImperativeHandle(
     ref,
@@ -103,7 +109,11 @@ export function RowMenu({
   );
 
   function items(): HTMLButtonElement[] {
-    return Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("[role='menuitem']:not(:disabled)") ?? []);
+    return Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>(
+        "[role='menuitem']:not(:disabled), [role='menuitemradio']:not(:disabled)",
+      ) ?? [],
+    );
   }
 
   function close(returnFocus: boolean) {
@@ -235,12 +245,28 @@ export function RowMenu({
             aria-label={hideButton ? label : undefined}
             aria-labelledby={hideButton ? undefined : buttonId}
             ref={menuRef}
-            className={styles.menu}
+            className={`${styles.menu} ${hasMarks ? styles.marked : ""}`}
             onKeyDown={onMenuKeyDown}
           >
             {entries.map((entry, index) =>
               entry.kind === "separator" ? (
                 <div key={`separator-${index}`} role="separator" className={folderStyles.separator} />
+              ) : entry.kind === "radio" ? (
+                <button
+                  key={entry.label}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={entry.checked}
+                  tabIndex={-1}
+                  className={folderStyles.item}
+                  onClick={() => {
+                    close(true);
+                    entry.onSelect();
+                  }}
+                >
+                  <span className={folderStyles.mark}>{entry.checked && <Check size={16} aria-hidden />}</span>
+                  <span className={folderStyles.path}>{entry.label}</span>
+                </button>
               ) : (
                 <button
                   key={entry.label}
@@ -254,6 +280,7 @@ export function RowMenu({
                     entry.onSelect();
                   }}
                 >
+                  {hasMarks && <span className={folderStyles.mark} />}
                   <span className={folderStyles.path}>{entry.label}</span>
                   {entry.hint && <span className={styles.hint}>{entry.hint}</span>}
                 </button>

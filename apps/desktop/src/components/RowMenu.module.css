@@ -7,19 +7,29 @@
 }
 
 /* FolderMenu's popover is absolute and 440px wide for folder paths; an action menu is
-   fixed to the window (RowMenu.tsx sets top/bottom and right) and hugs its labels. */
+   fixed to the window (RowMenu.tsx sets top/bottom and right, or left and top at the pointer)
+   and hugs its labels. `left: auto` also undoes FolderMenu's narrow-container rule
+   (`left: 0`), which would otherwise pin this popover to the window's left edge. */
 .wrap .popover {
   position: fixed;
   top: auto;
+  left: auto;
   right: auto;
   width: max-content;
   min-width: 200px;
   max-width: calc(100vw - 48px);
 }
 
-/* No check-mark column: one label per item. */
+/* No check-mark column: one label per item (unless the menu has radio entries, below). */
 .menu [role="menuitem"] {
   grid-template-columns: minmax(0, 1fr) auto;
+}
+
+/* A menu with radio entries keeps FolderMenu's check-mark column on every item, so the labels
+   line up; the trailing hint column stays. */
+.menu.marked [role="menuitem"],
+.menu.marked [role="menuitemradio"] {
+  grid-template-columns: 16px minmax(0, 1fr) auto;
 }
 
 /* The danger color the app uses for errors (the tools "failed" status, login-required rows). */

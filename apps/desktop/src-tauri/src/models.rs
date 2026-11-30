@@ -101,6 +101,22 @@ pub struct Settings {
     /// it again (a newer one is offered). None until the user skips one.
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// The order of the Downloads list (its list menu): as added (queue order), or with the
+    /// finished rows first.
+    #[serde(default)]
+    pub downloads_order: DownloadsOrder,
+}
+
+/// The order Downloads shows its rows in. The queue itself always stays in the order the rows
+/// were added; only the list on screen is reordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DownloadsOrder {
+    /// The queue order: oldest first.
+    #[default]
+    Added,
+    /// Failed, canceled and done rows first, then the running ones, then the waiting ones.
+    FinishedFirst,
 }
 
 /// The notification switches. `enabled = false` silences every notification; the three
@@ -171,6 +187,7 @@ impl Settings {
             source_auto_check: SourceAutoCheck::Off,
             notify: NotifySettings::default(),
             skipped_update_version: None,
+            downloads_order: DownloadsOrder::Added,
         }
     }
 
@@ -682,6 +699,25 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&settings).unwrap()["skippedUpdateVersion"],
             "0.2.0"
+        );
+    }
+
+    #[test]
+    fn downloads_order_is_added_by_default_and_round_trips_as_a_contract_name() {
+        let mut json =
+            serde_json::to_value(Settings::defaults("/absolute/downloads".to_owned())).unwrap();
+        assert_eq!(json["downloadsOrder"], "added");
+        // Settings saved before the list menu existed have no such field.
+        json.as_object_mut().unwrap().remove("downloadsOrder");
+        let settings = serde_json::from_value::<Settings>(json.clone()).unwrap();
+        assert_eq!(settings.downloads_order, DownloadsOrder::Added);
+
+        json["downloadsOrder"] = serde_json::json!("finishedFirst");
+        let settings = serde_json::from_value::<Settings>(json).unwrap();
+        assert_eq!(settings.downloads_order, DownloadsOrder::FinishedFirst);
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["downloadsOrder"],
+            "finishedFirst"
         );
     }
 

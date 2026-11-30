@@ -54,6 +54,12 @@ export const en: Translations = {
     stopCount: (count) => `Stop (${count})`,
     retryCount: (count) => `Retry (${count})`,
     removeCount: (count) => `Remove from list (${count})`,
+    removeDoneCount: (count) => `Remove only completed (${count})`,
+    listActions: "List actions",
+    orderAdded: "Order as added",
+    orderFinishedFirst: "Finished first",
+    removeAllDone: (count) => (count > 0 ? `Remove completed from the list (${count})` : "Remove completed from the list"),
+    retryAllFailed: (count) => (count > 0 ? `Retry all failed (${count})` : "Retry all failed"),
     removeFailed: (total, failed, message) =>
       `${failed} of ${total} could not be removed from the list: ${message}`,
     removedAlongside: (count) => ` ${count} other ${count === 1 ? "row is" : "rows are"} removed from Downloads.`,

@@ -60,6 +60,16 @@ export interface Translations {
     stopCount: (count: number) => string;
     retryCount: (count: number) => string;
     removeCount: (count: number) => string;
+    /** Selection menu / bar: remove only the completed rows of a selection that also holds others. */
+    removeDoneCount: (count: number) => string;
+    /** Accessible name of the "..." button at the right end of the head. */
+    listActions: string;
+    orderAdded: string;
+    orderFinishedFirst: string;
+    /** List menu: every completed row; count 0 gives the label without a number (the item is disabled). */
+    removeAllDone: (count: number) => string;
+    /** List menu: every failed row; count 0 gives the label without a number (the item is disabled). */
+    retryAllFailed: (count: number) => string;
     removeFailed: (total: number, failed: number, message: string) => string;
     removedAlongside: (count: number) => string;
   };
