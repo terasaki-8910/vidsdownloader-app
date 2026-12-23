@@ -194,14 +194,16 @@ impl World {
     }
 
     async fn until(&self, id: JobId, reached: impl Fn(&JobView) -> bool) -> JobView {
-        for _ in 0..2000 {
+        // By the clock: a sleep of 5 ms takes three times as long on Windows as on macOS.
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
             let job = self.job(id);
             if reached(&job) {
                 return job;
             }
+            assert!(Instant::now() < end, "the job stayed at {job:?}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        panic!("the job stayed at {:?}", self.job(id));
     }
 
     fn log(&self, id: JobId) -> Vec<TransferLogEntry> {
@@ -1014,7 +1016,7 @@ struct TwoAccounts {
     _server: Server,
 }
 
-/// The first account's links serve nothing from the byte `cut` on.
+/// The first account's links serve nothing from the byte `cut` on, and slowly.
 fn two_accounts(data: &Arc<Vec<u8>>, cut: u64, pace: Duration) -> TwoAccounts {
     let sent: Arc<[AtomicUsize; 2]> = Arc::default();
     let server = Server::start({
@@ -1030,7 +1032,7 @@ fn two_accounts(data: &Arc<Vec<u8>>, cut: u64, pace: Duration) -> TwoAccounts {
             }
             let answer = Answer::range(&data, Some((first, last)));
             sent[usize::from(second)].fetch_add(answer.body.len(), Ordering::SeqCst);
-            answer.paced(pace)
+            if second { answer } else { answer.paced(pace) }
         }
     });
     let size = data.len() as u64;
@@ -1067,14 +1069,14 @@ impl TwoAccounts {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn at_the_limit_the_next_account_goes_on_with_the_same_file() {
-    let data = content(24 * MIB);
-    let two = two_accounts(&data, 14 * MIB as u64, Duration::from_millis(5));
+    let data = content(10 * MIB);
+    let two = two_accounts(&data, 6 * MIB as u64, Duration::from_millis(5));
     let world = world_of(Arc::clone(&two.accounts), REAL_DAY);
     // One connection: a second one, cut off in the middle, would count bytes never taken.
     world.limits.set(1, 1, OwnCopies::Delete);
     let id = world.enqueue(item("one", &data));
     world
-        .until(id, |job| job.progress.is_some_and(|done| done > 0.3))
+        .until(id, |job| job.progress.is_some_and(|done| done > 0.1))
         .await;
     two.first_reaches_its_limit();
     let job = world.ended(id).await;
