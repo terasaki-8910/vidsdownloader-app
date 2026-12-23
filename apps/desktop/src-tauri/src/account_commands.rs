@@ -74,6 +74,9 @@ pub async fn account_remove(
         return Err("a site's last account cannot be removed".to_owned());
     }
     state.browser.delete_account_data(&app, account_id)?;
+    if site.name == SITE_NAME {
+        state.pikpak.sign_out(account_id);
+    }
     sites::remove_account(&lock_recover(&state.store), account_id, unix_now())?;
     emit_sites(&app, &state)
 }
@@ -96,7 +99,13 @@ pub async fn account_select(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    sites::select_account(&lock_recover(&state.store), site_id, account_id, unix_now())?;
+    {
+        let store = lock_recover(&state.store);
+        sites::select_account(&store, site_id, account_id, unix_now())?;
+        if sites::site_by_id(&store, site_id)?.name == SITE_NAME {
+            sites::put_account_first(&store, account_id, unix_now())?;
+        }
+    }
     emit_sites(&app, &state)
 }
 
@@ -122,7 +131,7 @@ pub async fn account_logout(
         return Err("only in-app accounts can be logged out".to_owned());
     }
     if site.name == SITE_NAME {
-        state.pikpak.sign_out();
+        state.pikpak.sign_out(account_id);
     }
     state.browser.clear_account(&app, account_id).await?;
     sites::set_account_cookie_status(
@@ -296,7 +305,7 @@ pub async fn login_finish(app: AppHandle, state: State<'_, AppState>) -> Result<
     if site.name == SITE_NAME {
         state
             .pikpak
-            .import_login(&state.browser, &site.domains)
+            .import_login(&state.browser, account_id, &site.domains)
             .await?;
         // The login is not in the cookies, so their number says nothing about it.
         cookie_count = cookie_count.max(1);
@@ -322,6 +331,8 @@ pub async fn login_cancel(app: AppHandle, state: State<'_, AppState>) -> Result<
 
 pub(crate) fn emit_sites(app: &AppHandle, state: &State<'_, AppState>) -> Result<(), String> {
     let sites = sites::list_sites(&lock_recover(&state.store))?;
+    state.pikpak.take_accounts(&sites);
+    crate::pikpak::report_accounts(app);
     app.emit("sites-updated", sites)
         .map_err(|error| error.to_string())
 }

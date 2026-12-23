@@ -4,7 +4,6 @@
 //! `dddd-zdf/gopeed-extension-pikpak`, which follows the web client. No error or `Debug`
 //! output may carry a token, a password, a signed URL or a query string.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
@@ -16,6 +15,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use url::{Url, form_urlencoded};
 
+use super::copies::{Allowance, Copies, named_copy};
 use super::listing::FolderPage;
 use super::sign::{CLIENT_ID, CLIENT_VERSION, PACKAGE_NAME, captcha_sign};
 use super::{PikPakError, PikPakItem};
@@ -34,11 +34,14 @@ const RETRY_WAITS: [u32; 3] = [1, 2, 4];
 /// A longer `Retry-After` is left to the caller.
 const MAX_RETRY_AFTER_S: u64 = 60;
 /// How long the copy to the user's drive may take, in ticks; it is polled once a tick.
-const TASK_TICKS: u32 = 60;
-/// How far this PC's clock may be ahead of PikPak's.
-const CLOCK_DIFFERENCE_S: i64 = 10 * 60;
+pub(super) const TASK_TICKS: u32 = 60;
+/// This module's own name for a copy that took longer.
+pub(super) const TASK_TIMEOUT: &str = "restore_timeout";
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 const MAX_MESSAGE_CHARS: usize = 300;
+/// The error codes for a refused captcha token and for too many requests in a short time.
+const CAPTCHA_REFUSED: i64 = 9;
+const TOO_FREQUENT: i64 = 10;
 const SHARE_REFERER: &str = "https://mypikpak.com/";
 const REDIRECT_URI: &str = "xlaccsdk01://xbase.cloud/callback?state=harbor";
 const LIST_FILTERS: &str = r#"{"phase":{"eq":"PHASE_TYPE_COMPLETE"},"trashed":{"eq":false}}"#;
@@ -138,7 +141,7 @@ impl fmt::Debug for DownloadLink {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Method {
+pub(super) enum Method {
     Get,
     Post,
 }
@@ -153,48 +156,39 @@ impl Method {
 }
 
 /// One request to the drive API.
-struct Call<'a> {
+pub(super) struct Call<'a> {
     method: Method,
     path: &'a str,
     /// Pairs with an empty value are left out.
     query: &'a [(&'a str, &'a str)],
     body: Option<Value>,
+    /// Sent a second time only when PikPak refused the first: it would act twice.
+    once: bool,
 }
 
 impl<'a> Call<'a> {
-    fn get(path: &'a str, query: &'a [(&'a str, &'a str)]) -> Self {
+    pub(super) fn get(path: &'a str, query: &'a [(&'a str, &'a str)]) -> Self {
         Self {
             method: Method::Get,
             path,
             query,
             body: None,
+            once: false,
         }
     }
 
-    fn post(path: &'a str, body: Value) -> Self {
+    pub(super) fn post(path: &'a str, body: Value) -> Self {
         Self {
             method: Method::Post,
             path,
             query: &[],
             body: Some(body),
+            once: false,
         }
     }
-}
 
-/// A copy this client saved to the user's drive.
-#[derive(Clone)]
-struct OwnCopy {
-    id: String,
-    /// Unix seconds.
-    asked_at: i64,
-}
-
-impl OwnCopy {
-    fn dated(&self, link: DownloadLink) -> DownloadLink {
-        DownloadLink {
-            own_copied_at: Some(self.asked_at),
-            ..link
-        }
+    fn once(self) -> Self {
+        Self { once: true, ..self }
     }
 }
 
@@ -228,6 +222,9 @@ impl Refusal {
         if let Some(named) = named_error(&self.error, &message) {
             return named;
         }
+        if self.code == TOO_FREQUENT {
+            return PikPakError::TooFrequent(message);
+        }
         if session_expired(self.code) && !signed_in {
             return PikPakError::LoginRequired {
                 preview_bytes: None,
@@ -240,6 +237,7 @@ impl Refusal {
             };
         }
         PikPakError::Api {
+            status: self.status,
             code: self.code,
             error: scrub(&self.error, secrets),
             message,
@@ -280,18 +278,26 @@ pub struct PikPakClient {
     captcha: Mutex<Captcha>,
     /// Copies to the user's drive run one at a time.
     restoring: Mutex<()>,
-    /// Copies made by this client, by share and file id: a link that failed after the copy
-    /// was made does not copy the file a second time.
-    restored: Mutex<HashMap<(String, String), OwnCopy>>,
+    /// The copies in the user's drive the app knows of, on one list with those of the other
+    /// accounts.
+    pub(super) copies: Arc<Copies>,
+    /// Held while copies are removed, which one thread at a time does for all.
+    pub(super) removing: Mutex<()>,
+    pub(super) allowance: Mutex<Option<Allowance>>,
     agent: ureq::Agent,
     /// Follows redirects, which the API requests must not.
     media_agent: ureq::Agent,
     /// The unit of every wait; a second outside tests.
-    tick: Duration,
+    pub(super) tick: Duration,
 }
 
 impl PikPakClient {
-    pub fn new(endpoints: Endpoints, device_id: String, sessions: Arc<dyn SessionStore>) -> Self {
+    pub fn new(
+        endpoints: Endpoints,
+        device_id: String,
+        sessions: Arc<dyn SessionStore>,
+        copies: Arc<Copies>,
+    ) -> Self {
         let agent = |redirects| -> ureq::Agent {
             ureq::Agent::config_builder()
                 .timeout_connect(Some(TIMEOUT))
@@ -312,7 +318,9 @@ impl PikPakClient {
             refreshing: Mutex::new(()),
             captcha: Mutex::default(),
             restoring: Mutex::new(()),
-            restored: Mutex::default(),
+            copies,
+            removing: Mutex::new(()),
+            allowance: Mutex::default(),
             agent: agent(0),
             media_agent: agent(5),
             tick: Duration::from_secs(1),
@@ -330,24 +338,34 @@ impl PikPakClient {
         lock(&self.session).is_some()
     }
 
-    /// Trades the refresh token for a session and stores it. The token rotates on every
-    /// refresh. A refused token gives `LoginExpired` and leaves the current login alone.
-    pub fn sign_in(&self, refresh_token: &str) -> Result<(), PikPakError> {
+    /// The signed-in account's id; empty without a login.
+    pub(super) fn user_id(&self) -> String {
+        lock(&self.session)
+            .as_ref()
+            .map(|session| session.user_id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Trades a refresh token from PikPak's web page for a session. The token works once. A
+    /// refused one gives `LoginExpired`.
+    pub(super) fn trade(&self, refresh_token: &str) -> Result<Session, PikPakError> {
         // A token copied from a browser's console often comes with its quotes.
         let token = refresh_token.trim().trim_matches(['"', '\'']).trim();
         if token.is_empty() {
             return Err(PikPakError::LoginExpired);
         }
+        self.request_session(token, &CancelToken::new())
+    }
+
+    /// Logs in with a new session and stores it.
+    pub(super) fn sign_in(&self, session: Session) {
+        // After a refresh of the old session that is under way.
         let _one = lock(&self.refreshing);
-        let session = self.request_session(token, &CancelToken::new())?;
-        lock(&self.restored).clear();
         self.adopt(session);
-        Ok(())
     }
 
     pub fn sign_out(&self) {
         let _one = lock(&self.refreshing);
-        lock(&self.restored).clear();
         self.forget();
     }
 
@@ -421,9 +439,8 @@ impl PikPakClient {
         item: &PikPakItem,
         cancel: &CancelToken,
     ) -> Result<DownloadLink, PikPakError> {
-        if let Some(own) = &item.own_file_id
-            && self.signed_in()
-            && let Some(link) = self.own_link(own, cancel)?
+        if self.signed_in()
+            && let Some(link) = self.copy_link(item, cancel)?
         {
             return Ok(link);
         }
@@ -460,85 +477,46 @@ impl PikPakClient {
                 Err(TryLockError::WouldBlock) => wait(self.tick.min(WAIT_SLICE), cancel)?,
             }
         };
-        let key = (item.share_id.clone(), item.file_id.clone());
-        let made = lock(&self.restored).get(&key).cloned();
-        if let Some(own) = made
-            && let Some(link) = self.own_link(&own.id, cancel)?
-        {
-            return Ok(own.dated(link));
+        // Another job of the same file may have made one while this one waited.
+        if let Some(link) = self.copy_link(item, cancel)? {
+            return Ok(link);
         }
-        let asked_at = unix_now();
-        let own = OwnCopy {
-            id: self.restore(item, &token, cancel)?,
-            asked_at,
-        };
-        lock(&self.restored).insert(key, own.clone());
-        self.own_link(&own.id, cancel)?
-            .map(|link| own.dated(link))
-            .ok_or_else(|| PikPakError::BadAnswer("the saved copy has no download link".to_owned()))
-    }
-
-    /// Lets go of the copy the app made for `item`: moves it to the drive's trash or, with
-    /// `forever`, deletes it. Deleting needs proof that the app made the file: one older than
-    /// the copy is left alone, and one whose age is unknown goes to the trash.
-    pub fn discard_own_copy(&self, item: &PikPakItem, forever: bool) -> Result<(), PikPakError> {
-        let Some(own_file_id) = item.own_file_id.as_deref() else {
-            return Ok(());
-        };
-        if !self.signed_in() {
-            return Err(PikPakError::LoginRequired {
-                preview_bytes: None,
-            });
-        }
-        let cancel = CancelToken::new();
-        let mut path = "/drive/v1/files:batchTrash";
-        if forever && let Some(asked_at) = item.own_copied_at {
-            let own = format!("/drive/v1/files/{}", path_id(own_file_id)?);
-            let file = self.call(Call::get(&own, &[]), &cancel)?;
-            if let Ok(created) = OffsetDateTime::parse(text(&file["created_time"]), &Rfc3339) {
-                if created.unix_timestamp() + CLOCK_DIFFERENCE_S < asked_at {
-                    return Err(PikPakError::BadAnswer(
-                        "the file on the drive is older than the app's copy; it was left alone"
-                            .to_owned(),
-                    ));
-                }
-                path = "/drive/v1/files:batchDelete";
+        self.check_allowance(item, cancel)?;
+        match self.ask_for_copy(item, &token, cancel) {
+            Err(PikPakError::Api { error, .. }) if error == "file_restore_own" => {
+                return self.original_link(item, cancel);
             }
+            asked => asked?,
         }
-        self.call(Call::post(path, json!({ "ids": [own_file_id] })), &cancel)?;
-        lock(&self.restored).retain(|_, own| own.id != own_file_id);
-        Ok(())
+        self.copy_link(item, cancel)?
+            .ok_or_else(|| PikPakError::BadAnswer("the saved copy is not in the drive".to_owned()))
     }
 
-    /// The link of a file in the user's drive; `None` when the file is gone, trashed or has
-    /// no link.
-    fn own_link(
+    /// The link of a file the user shared themselves: it is in their drive already. Not a
+    /// copy of the app's, so nothing may ever remove it.
+    fn original_link(
         &self,
-        own_file_id: &str,
+        item: &PikPakItem,
         cancel: &CancelToken,
-    ) -> Result<Option<DownloadLink>, PikPakError> {
-        let path = format!("/drive/v1/files/{}", path_id(own_file_id)?);
-        let query = [
-            ("_magic", "2021"),
-            ("usage", "FETCH"),
-            ("thumbnail_size", "SIZE_LARGE"),
-        ];
-        match self.call(Call::get(&path, &query), cancel) {
-            Ok(file) if file["trashed"].as_bool() == Some(true) => Ok(None),
-            Ok(file) => Ok(direct_link(&file, Some(own_file_id))),
-            Err(PikPakError::FileGone | PikPakError::Http { status: 404, .. }) => Ok(None),
-            Err(PikPakError::Api { error, .. }) if error.contains("not_found") => Ok(None),
-            Err(error) => Err(error),
-        }
+    ) -> Result<DownloadLink, PikPakError> {
+        let path = format!("/drive/v1/files/{}", path_id(&item.file_id)?);
+        let file = self.call(Call::get(&path, &[("usage", "FETCH")]), cancel)?;
+        direct_link(&file, Some(&item.file_id))
+            .map(|link| DownloadLink {
+                own_file_id: None,
+                ..link
+            })
+            .ok_or_else(|| PikPakError::BadAnswer("the file has no download link".to_owned()))
     }
 
-    /// Saves the share's file to the user's drive and returns the copy's id.
-    fn restore(
+    /// Asks PikPak to save the share's file to the user's drive. Returns the copy's id if it
+    /// is made at once, and the id of the task that makes it.
+    pub(super) fn restore(
         &self,
         item: &PikPakItem,
         pass_code_token: &str,
         cancel: &CancelToken,
-    ) -> Result<String, PikPakError> {
+    ) -> Result<(Option<String>, Option<String>), PikPakError> {
         let mut body = json!({
             "share_id": item.share_id,
             "pass_code_token": pass_code_token,
@@ -548,37 +526,29 @@ impl PikPakClient {
         if !item.folder_ids.is_empty() {
             body["ancestor_ids"] = json!(item.folder_ids);
         }
-        let answer = self.call(Call::post("/drive/v1/share/restore", body), cancel)?;
+        let answer = self.call(Call::post("/drive/v1/share/restore", body).once(), cancel)?;
         check_share_status(&answer)?;
-        let trace = if text(&answer["restore_status"]) == "RESTORE_COMPLETE" {
-            answer["params"]["trace_file_ids"].clone()
-        } else {
-            let task = text(&answer["restore_task_id"]);
-            if task.is_empty() {
-                return Err(PikPakError::BadAnswer(
-                    "the copy to the drive did not start".to_owned(),
-                ));
-            }
-            self.wait_for_task(task, cancel)?
-        };
-        // A JSON object in a string: the share's file id to the copy's id.
-        let trace = match trace.as_str() {
-            Some(encoded) => serde_json::from_str(encoded).unwrap_or(Value::Null),
-            None => trace,
-        };
-        let own = text(&trace[item.file_id.as_str()]);
-        if own.is_empty() {
+        let id = named_copy(&answer["params"]["trace_file_ids"], &item.file_id)
+            // Until the copy is made, PikPak may repeat the ids it was asked for.
+            .filter(|id| *id != item.file_id);
+        let task = Some(text(&answer["restore_task_id"]).to_owned()).filter(|id| !id.is_empty());
+        if id.is_none() && task.is_none() {
             return Err(PikPakError::BadAnswer(
-                "the copy to the drive did not name the saved file".to_owned(),
+                "the copy to the drive did not start".to_owned(),
             ));
         }
-        Ok(own.to_owned())
+        Ok((id, task))
     }
 
-    /// Polls the task once a tick and returns its `trace_file_ids`.
-    fn wait_for_task(&self, task_id: &str, cancel: &CancelToken) -> Result<Value, PikPakError> {
+    /// Polls the task once a tick, for `ticks` at most, and returns its `trace_file_ids`.
+    pub(super) fn wait_for_task(
+        &self,
+        task_id: &str,
+        ticks: u32,
+        cancel: &CancelToken,
+    ) -> Result<Value, PikPakError> {
         let path = format!("/drive/v1/tasks/{}", path_id(task_id)?);
-        let deadline = Instant::now() + self.tick * TASK_TICKS;
+        let deadline = Instant::now() + self.tick * ticks;
         loop {
             wait(self.tick, cancel)?;
             let mut task = self.call(Call::get(&path, &[]), cancel)?;
@@ -592,6 +562,7 @@ impl PikPakClient {
                 let message = message.trim();
                 return Err(
                     named_error(message, message).unwrap_or_else(|| PikPakError::Api {
+                        status: 0,
                         code: 0,
                         error: "restore_failed".to_owned(),
                         message: message.to_owned(),
@@ -603,8 +574,9 @@ impl PikPakClient {
             }
             if Instant::now() >= deadline {
                 return Err(PikPakError::Api {
+                    status: 0,
                     code: 0,
-                    error: "restore_timeout".to_owned(),
+                    error: TASK_TIMEOUT.to_owned(),
                     message: "the copy to the drive was not ready in time".to_owned(),
                 });
             }
@@ -656,7 +628,7 @@ impl PikPakClient {
     /// well past that point and one at the end; the first byte alone proves nothing.
     fn reach(&self, url: &str, size: u64, cancel: &CancelToken) -> Result<Reach, PikPakError> {
         for at in [size / 4 * 3, size - 1] {
-            let reply = self.with_retries(cancel, || {
+            let reply = self.with_retries(&RETRY_WAITS, cancel, || {
                 let response = self
                     .media_agent
                     .get(url)
@@ -683,7 +655,7 @@ impl PikPakClient {
 
     /// A drive API request, repeated with a new captcha token or session when the answer
     /// asks for one.
-    fn call(&self, call: Call<'_>, cancel: &CancelToken) -> Result<Value, PikPakError> {
+    pub(super) fn call(&self, call: Call<'_>, cancel: &CancelToken) -> Result<Value, PikPakError> {
         let mut repeats = 0;
         loop {
             self.refresh_if_due(cancel)?;
@@ -694,7 +666,8 @@ impl PikPakClient {
                 Err(Failure::Refused { refusal, captcha }) => (refusal, captcha),
             };
             if repeats < MAX_REPEATS {
-                if refusal.code == 9 {
+                // PikPak sends the same code for some files it refuses, with a name of their own.
+                if refusal.code == CAPTCHA_REFUSED && !refusal.error.starts_with("file_") {
                     let mut current = lock(&self.captcha);
                     // Another thread may have replaced the refused token already.
                     if current.token == captcha {
@@ -747,7 +720,8 @@ impl PikPakClient {
         }
         let body = call.body.as_ref().map(Value::to_string);
         let headers = self.headers(&captcha, session);
-        let reply = self.send(call.method, &url, &headers, body.as_deref(), cancel)?;
+        let tries = if call.once { &[] } else { &RETRY_WAITS[..] };
+        let reply = self.send(call.method, &url, &headers, body.as_deref(), tries, cancel)?;
         judge(reply, &captcha)
     }
 
@@ -789,7 +763,14 @@ impl PikPakClient {
             self.endpoints.user
         );
         let headers = self.headers(&previous, session);
-        let reply = self.send(Method::Post, &url, &headers, Some(&body), cancel)?;
+        let reply = self.send(
+            Method::Post,
+            &url,
+            &headers,
+            Some(&body),
+            &RETRY_WAITS,
+            cancel,
+        )?;
         let answer = judge(reply, &previous).inspect_err(|_| {
             // The old token may be what was refused.
             *lock(&self.captcha) = Captcha::default();
@@ -829,9 +810,10 @@ impl PikPakClient {
         url: &str,
         headers: &[(&'static str, String)],
         body: Option<&str>,
+        waits: &[u32],
         cancel: &CancelToken,
     ) -> Result<Reply, PikPakError> {
-        self.with_retries(cancel, || {
+        self.with_retries(waits, cancel, || {
             let mut response = match method {
                 Method::Get => {
                     let mut request = self.agent.get(url);
@@ -860,13 +842,14 @@ impl PikPakClient {
         })
     }
 
-    /// Runs `once` until it does not meet transient trouble, up to four times.
+    /// Runs `once` until it does not meet transient trouble, again after each of `waits`.
     fn with_retries(
         &self,
+        waits: &[u32],
         cancel: &CancelToken,
         mut once: impl FnMut() -> Result<Reply, ureq::Error>,
     ) -> Result<Reply, PikPakError> {
-        let mut waits = RETRY_WAITS.into_iter();
+        let mut waits = waits.iter().copied();
         loop {
             if cancel.is_cancelled() {
                 return Err(PikPakError::Canceled);
@@ -958,7 +941,14 @@ impl PikPakClient {
         .to_string();
         // The web client is a public one: no captcha, no old access token, no secret.
         let headers = self.headers("", None);
-        let reply = self.send(Method::Post, &url, &headers, Some(&body), cancel)?;
+        let reply = self.send(
+            Method::Post,
+            &url,
+            &headers,
+            Some(&body),
+            &RETRY_WAITS,
+            cancel,
+        )?;
         let status = reply.status;
         match judge(reply, "") {
             Ok(answer) => {
@@ -1018,6 +1008,11 @@ impl PikPakClient {
         }
     }
 
+    /// Text the server wrote, made safe for a message.
+    pub(super) fn scrubbed(&self, message: &str) -> String {
+        scrub(message, &self.secrets())
+    }
+
     /// What must not appear in a message the server wrote.
     fn secrets(&self) -> Vec<String> {
         let mut secrets = vec![lock(&self.captcha).token.clone()];
@@ -1030,11 +1025,11 @@ impl PikPakClient {
 }
 
 /// A poisoned lock still holds usable data: every write here is a single assignment.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn wait(duration: Duration, cancel: &CancelToken) -> Result<(), PikPakError> {
+pub(super) fn wait(duration: Duration, cancel: &CancelToken) -> Result<(), PikPakError> {
     let until = Instant::now() + duration;
     loop {
         if cancel.is_cancelled() {
@@ -1141,8 +1136,9 @@ fn named_error(error: &str, message: &str) -> Option<PikPakError> {
     } else if error.contains("daily") && error.contains("limit") {
         let said = if message.is_empty() { &error } else { message };
         Some(PikPakError::DailyLimit(said.to_owned()))
+    } else if error.contains("file_in_recycle_bin") {
+        Some(PikPakError::InTrash)
     } else if error.contains("file_deleted")
-        || error.contains("file_in_recycle_bin")
         || (error.contains("file") && error.contains("not_found"))
     {
         Some(PikPakError::FileGone)
@@ -1180,7 +1176,7 @@ fn scrub(message: &str, secrets: &[String]) -> String {
 }
 
 /// An id that goes into a request's path: it must not be able to change the path.
-fn path_id(id: &str) -> Result<&str, PikPakError> {
+pub(super) fn path_id(id: &str) -> Result<&str, PikPakError> {
     let plain = !id.is_empty()
         && id
             .bytes()
@@ -1196,7 +1192,7 @@ fn is_web_url(url: &str) -> bool {
 
 /// The original file's link in a file's description: `web_content_link`, else, for the
 /// user's own file, the `application/octet-stream` link.
-fn direct_link(file: &Value, own_file_id: Option<&str>) -> Option<DownloadLink> {
+pub(super) fn direct_link(file: &Value, own_file_id: Option<&str>) -> Option<DownloadLink> {
     let octet = &file["links"]["application/octet-stream"];
     let mut url = text(&file["web_content_link"]);
     if !is_web_url(url) && own_file_id.is_some() {

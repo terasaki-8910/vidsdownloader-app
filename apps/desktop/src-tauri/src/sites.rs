@@ -335,6 +335,33 @@ pub fn select_account(
     save_site(store, &site, now).map(|_| ())
 }
 
+/// Moves an account past its neighbour. For PikPak the order is that of use, so the first
+/// account is the selected one.
+pub fn move_account(store: &Store, account_id: i64, up: bool, now: i64) -> Result<(), String> {
+    let (mut site, _) = site_and_account(store, account_id)?;
+    let at = site
+        .accounts
+        .iter()
+        .position(|account| account.id == account_id)
+        .unwrap_or(0);
+    let other = if up { at.checked_sub(1) } else { Some(at + 1) };
+    let Some(other) = other.filter(|other| *other < site.accounts.len()) else {
+        return Ok(());
+    };
+    site.accounts.swap(at, other);
+    site.selected_account_id = site.accounts.first().map(|account| account.id);
+    save_site(store, &site, now).map(|_| ())
+}
+
+/// Selects an account and puts it before the others.
+pub fn put_account_first(store: &Store, account_id: i64, now: i64) -> Result<(), String> {
+    let (mut site, account) = site_and_account(store, account_id)?;
+    site.accounts.retain(|item| item.id != account_id);
+    site.accounts.insert(0, account);
+    site.selected_account_id = Some(account_id);
+    save_site(store, &site, now).map(|_| ())
+}
+
 pub fn set_account_method(
     store: &Store,
     account_id: i64,
@@ -467,6 +494,36 @@ mod tests {
             serde_json::from_value::<SiteProfileData>(value).unwrap(),
             data
         );
+    }
+
+    #[test]
+    fn moved_accounts_keep_the_first_one_selected() {
+        let store = Store::open_in_memory().unwrap();
+        seed_builtin_sites(&store, 1).unwrap();
+        let site = |store: &Store| list_sites(store).unwrap().remove(0);
+        let id = site(&store).id;
+        for label in ["b", "c"] {
+            add_account(&store, id, label, 1).unwrap();
+        }
+        let ids: Vec<i64> = site(&store).accounts.iter().map(|a| a.id).collect();
+        let [a, b, c] = ids[..] else { unreachable!() };
+        let check = |expected: [i64; 3]| {
+            let site = site(&store);
+            let order: Vec<i64> = site.accounts.iter().map(|a| a.id).collect();
+            assert_eq!(order, expected);
+            assert_eq!(site.selected_account_id, Some(expected[0]));
+        };
+        move_account(&store, c, true, 2).unwrap();
+        check([a, c, b]);
+        move_account(&store, a, false, 2).unwrap();
+        check([c, a, b]);
+        // There is nothing beyond the ends.
+        move_account(&store, c, true, 2).unwrap();
+        move_account(&store, b, false, 2).unwrap();
+        check([c, a, b]);
+        put_account_first(&store, b, 2).unwrap();
+        check([b, c, a]);
+        assert!(move_account(&store, 9999, true, 2).is_err());
     }
 
     #[test]

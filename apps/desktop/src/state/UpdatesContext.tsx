@@ -7,7 +7,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { updater } from "../ipc";
 import type { UpdateInfo } from "../ipc/contract";
-import { activeJobCount } from "../lib/jobStats";
+import { activeJobCount, waitsForLimit } from "../lib/jobStats";
 import { useJobs } from "./JobsContext";
 import { useSettings } from "./SettingsContext";
 
@@ -66,7 +66,9 @@ function messageOf(error: unknown): string {
 
 export function UpdatesProvider({ children }: { children: ReactNode }) {
   const { settings, updateSettings } = useSettings();
-  const { jobs } = useJobs();
+  const { jobs: allJobs } = useJobs();
+  // A download that waits for tomorrow goes on after a restart; an update need not wait for it.
+  const jobs = useMemo(() => allJobs.filter((job) => !waitsForLimit(job)), [allJobs]);
 
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [check, setCheck] = useState<UpdateCheck>({ status: "none" });

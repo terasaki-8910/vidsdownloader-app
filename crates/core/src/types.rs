@@ -92,6 +92,8 @@ pub enum ErrorCategory {
     Postprocess,
     /// The user's own PikPak drive has no room for the copy a download needs.
     DriveFull,
+    /// The user's PikPak account may download or copy nothing more today.
+    DailyLimit,
     /// The disk the file is saved on is full.
     DiskFull,
     Unknown,

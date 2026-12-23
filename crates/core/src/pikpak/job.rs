@@ -4,12 +4,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use tokio::sync::watch;
+
+use super::accounts::Claim;
 use super::gate::{Gate, Pass, Priority};
-use super::{
-    DownloadLink, OwnCopies, PikPakClient, PikPakError, PikPakItem, SITE_NAME, gcid, target,
-};
+use super::{DownloadLink, OwnCopies, PikPakError, PikPakItem, SITE_NAME, gcid, target};
 use crate::cookie_jar::unix_now;
 use crate::executor::{JobOptions, already_saved_outcome};
 use crate::naming::TargetOs;
@@ -50,22 +51,68 @@ const MAX_CONNECTIONS: u32 = 16;
 /// A link is not used in its last minute.
 const LINK_MARGIN_S: i64 = 60;
 
-/// Where links come from: the PikPak client, or a stand-in for it in tests. Calls block.
+const DAY_S: i64 = 24 * 60 * 60;
+/// PikPak's day starts at midnight in Singapore, in seconds from midnight UTC. The daily limit
+/// starts over then.
+const DAY_STARTS_S: i64 = 16 * 60 * 60;
+/// How long after that the first file goes on: the clocks may differ.
+const AFTER_RESET_S: i64 = 2 * 60;
+/// Waits, in minutes, when the limit still holds after the day has started. Then the next day
+/// is waited for.
+const RECHECKS_MIN: [i64; 5] = [10, 20, 40, 60, 60];
+/// A limit met this soon after the start of the day is taken for the one of the day before.
+const LATE_RESET_S: i64 = 30 * 60;
+/// A wait of hours looks at the clock this often: a sleeping PC holds up timers.
+const CLOCK_SLICE: Duration = Duration::from_secs(20);
+
+/// Where links come from: the user's accounts, or a stand-in for them in tests. Calls block.
 pub trait LinkSource: Send + Sync + 'static {
     /// A URL that serves the complete file.
-    fn link(&self, item: &PikPakItem, cancel: &CancelToken) -> Result<DownloadLink, PikPakError>;
-    /// Moves the copy the app made on the user's drive to that drive's trash, or deletes it.
-    fn discard_own_copy(&self, item: &PikPakItem, forever: bool) -> Result<(), PikPakError>;
+    fn link(&self, item: &PikPakItem, cancel: &CancelToken) -> Result<Grant, PikPakError>;
+    /// The file is saved: the copy the app made of it on the user's drive has served its
+    /// purpose, and `how` says what happens to it.
+    fn let_go(&self, item: &PikPakItem, how: OwnCopies) -> Result<(), PikPakError>;
+    /// Tries again to remove copies that have served their purpose. Whether any is gone now.
+    fn make_room(&self, how: OwnCopies) -> bool;
+    /// Tells when a file that waits for the limit to end should ask again at once.
+    fn offers(&self) -> Option<watch::Receiver<()>>;
 }
 
-impl LinkSource for PikPakClient {
-    fn link(&self, item: &PikPakItem, cancel: &CancelToken) -> Result<DownloadLink, PikPakError> {
-        Self::link(self, item, cancel)
-    }
+/// A link to download from, which keeps its account in use until it is dropped.
+pub struct Grant {
+    pub(super) link: DownloadLink,
+    /// The account's name, if there are several.
+    pub(super) account: Option<String>,
+    pub(super) _claim: Option<Claim>,
+}
 
-    fn discard_own_copy(&self, item: &PikPakItem, forever: bool) -> Result<(), PikPakError> {
-        Self::discard_own_copy(self, item, forever)
+impl From<DownloadLink> for Grant {
+    fn from(link: DownloadLink) -> Self {
+        Self {
+            link,
+            account: None,
+            _claim: None,
+        }
     }
+}
+
+/// Numbers PikPak's days.
+pub(super) fn limit_day(now: i64) -> i64 {
+    (now - DAY_STARTS_S).div_euclid(DAY_S)
+}
+
+/// How long a file whose account is at its limit waits, in seconds. `waited` is how often it
+/// did so already without getting anything.
+fn limit_wait(now: i64, waited: u32) -> i64 {
+    let day_started = limit_day(now) * DAY_S + DAY_STARTS_S;
+    let next_day = day_started + DAY_S + AFTER_RESET_S - now;
+    let step = waited as usize % (RECHECKS_MIN.len() + 1);
+    let recheck = match step.checked_sub(1) {
+        Some(step) => RECHECKS_MIN[step],
+        None if now - day_started < LATE_RESET_S => RECHECKS_MIN[0],
+        None => return next_day,
+    };
+    (recheck * 60).min(next_day)
 }
 
 /// The user's settings, which apply to running downloads at once.
@@ -95,7 +142,7 @@ impl Limits {
         self.gate.set_limit(files as usize);
     }
 
-    fn copies(&self) -> OwnCopies {
+    pub fn copies(&self) -> OwnCopies {
         *lock(&self.copies)
     }
 
@@ -117,6 +164,8 @@ pub struct Downloader {
     copies_in_use: Arc<AtomicUsize>,
     os: TargetOs,
     waits: [Duration; 5],
+    /// See [`limit_wait`].
+    limit_wait: fn(i64, u32) -> Duration,
 }
 
 /// Counts a job's copy among those in use for as long as the job runs.
@@ -140,6 +189,8 @@ enum End {
     /// The queue ends the job as canceled whatever is returned.
     Canceled,
     Failed(JobFailure),
+    /// No account may download the file for now.
+    AtLimit(Trouble),
 }
 
 /// A failed try and what to do about it.
@@ -151,12 +202,16 @@ struct Trouble {
     retry_after: Option<Duration>,
     /// The link is of no more use.
     drop_link: bool,
+    /// PikPak has the copy in the drive but gives no link for it.
+    useless_copy: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Next {
     /// Trying again cannot help.
     Stop,
+    /// Try again when the limit is over.
+    AfterLimit,
     /// Try again at once: the next try takes another way.
     Now,
     /// Try again for as long as it takes.
@@ -183,6 +238,9 @@ impl Downloader {
             copies_in_use: Arc::default(),
             os,
             waits: WAITS,
+            limit_wait: |now, waited| {
+                Duration::from_secs(u64::try_from(limit_wait(now, waited)).unwrap_or(0))
+            },
         }
     }
 
@@ -214,6 +272,8 @@ impl Downloader {
             options,
             item,
             copy,
+            account: None,
+            offers: self.links.offers(),
             log: Arc::clone(&log),
         };
         match attempt.run().await {
@@ -228,6 +288,7 @@ impl Downloader {
                 log.add(TransferEvent::Stopped, None, String::new());
                 Err(failure(ErrorCategory::Unknown, "canceled"))
             }
+            Err(End::AtLimit(trouble)) => Err(failure(trouble.category, trouble.message)),
             Err(End::Failed(error)) => {
                 // The error that ended it usually has a line of its own already.
                 let said = lock(&log.counts).last_error.as_ref() == Some(&error.message);
@@ -295,17 +356,38 @@ struct Attempt<'a> {
     options: JobOptions,
     item: PikPakItem,
     copy: Option<CopyInUse>,
+    /// The name of the account last downloaded with.
+    account: Option<String>,
+    offers: Option<watch::Receiver<()>>,
     log: Arc<Log>,
 }
 
 impl Attempt<'_> {
     async fn run(&mut self) -> Result<PathBuf, End> {
+        let mut waited = 0;
+        loop {
+            let before = lock(&self.log.counts).transferred;
+            let trouble = match self.run_until_the_limit().await {
+                Err(End::AtLimit(trouble)) => trouble,
+                end => return end,
+            };
+            if lock(&self.log.counts).transferred >= before + PROGRESS_BYTES {
+                waited = 0;
+            }
+            if self.wait_for_the_limit(waited, &trouble).await? {
+                waited += 1;
+            }
+        }
+    }
+
+    async fn run_until_the_limit(&mut self) -> Result<PathBuf, End> {
         let priority = if self.item.target.is_some() {
             Priority::Resume
         } else {
             Priority::New
         };
         let pass = self.enter(priority).await?;
+        self.job.sink.set_retry(None);
         self.report_state(JobState::Probing);
         let part = self.open_part().await?;
         self.report_state(JobState::Downloading);
@@ -325,7 +407,7 @@ impl Attempt<'_> {
     /// Downloads, checks and names the file, for as long as trying again can help.
     async fn download(&mut self, part: &Arc<PartFile>, pass: Pass) -> Result<PathBuf, End> {
         let mut pass = Some(pass);
-        let mut link: Option<DownloadLink> = None;
+        let mut link: Option<Grant> = None;
         let mut fetched_before = false;
         let mut tuner = Tuner::new(self.owner.limits.connections());
         let mut mismatches = Mismatches::default();
@@ -338,10 +420,14 @@ impl Attempt<'_> {
                 .try_once(part, &mut link, &mut fetched_before, &mut tuner)
                 .await
             {
-                Ok(()) => match self.verify(part, &mut mismatches).await {
-                    Ok(()) => break,
-                    Err(trouble) => trouble,
-                },
+                Ok(()) => {
+                    // The account is free for others while the file is checked.
+                    link = None;
+                    match self.verify(part, &mut mismatches).await {
+                        Ok(()) => break,
+                        Err(trouble) => trouble,
+                    }
+                }
                 Err(trouble) => trouble,
             };
             if self.job.cancel.is_cancelled() {
@@ -363,6 +449,7 @@ impl Attempt<'_> {
             }
             let limited = match trouble.next {
                 Next::Stop => return Err(trouble.into_end()),
+                Next::AfterLimit => return Err(End::AtLimit(trouble)),
                 Next::Now => continue,
                 // A link that worked before has expired; only a new one that is refused too has
                 // to wait.
@@ -373,6 +460,9 @@ impl Attempt<'_> {
             in_a_row += 1;
             stuck = if limited { stuck + 1 } else { 0 };
             if stuck >= MAX_STUCK {
+                if trouble.useless_copy {
+                    self.remove_copy().await;
+                }
                 return Err(trouble.into_end());
             }
             // A link that fails twice in a row may point at a delivery server in trouble.
@@ -467,7 +557,7 @@ impl Attempt<'_> {
     async fn try_once(
         &mut self,
         part: &Arc<PartFile>,
-        link: &mut Option<DownloadLink>,
+        link: &mut Option<Grant>,
         fetched_before: &mut bool,
         tuner: &mut Tuner,
     ) -> Result<(), Trouble> {
@@ -475,8 +565,10 @@ impl Attempt<'_> {
             return Ok(());
         }
         let fresh = match link.take() {
-            Some(link) if !expired(&link) => link,
-            _ => {
+            Some(grant) if !expired(&grant.link) => grant,
+            // The old one is dropped first: it keeps its account in use.
+            old => {
+                drop(old);
                 let fresh = self.fetch_link().await?;
                 if std::mem::replace(fetched_before, true) {
                     self.log.refreshed();
@@ -484,8 +576,8 @@ impl Attempt<'_> {
                 fresh
             }
         };
-        let from_share = fresh.own_file_id.is_none();
-        let url = link.insert(fresh).url.clone();
+        let from_share = fresh.link.own_file_id.is_none();
+        let url = link.insert(fresh).link.url.clone();
 
         let (http, part_file, cancel) = (
             self.owner.http.clone(),
@@ -561,25 +653,33 @@ impl Attempt<'_> {
         })
     }
 
-    async fn fetch_link(&mut self) -> Result<DownloadLink, Trouble> {
+    async fn fetch_link(&mut self) -> Result<Grant, Trouble> {
+        // What is offered from here on may be news to this request.
+        if let Some(offers) = &mut self.offers {
+            offers.mark_unchanged();
+        }
         let (links, item, cancel) = (
             Arc::clone(&self.owner.links),
             self.item.clone(),
             self.job.cancel.clone(),
         );
         // A request in flight cannot be interrupted, but a canceled job need not wait for it.
-        let link = tokio::select! {
-            link = blocking(move || links.link(&item, &cancel)) => link,
+        let grant = tokio::select! {
+            grant = blocking(move || links.link(&item, &cancel)) => grant,
             () = self.job.cancel.cancelled() => Err(PikPakError::Canceled),
-        }
-        .map_err(|error| {
-            let full = error == PikPakError::DriveFull;
-            let mut trouble = Trouble::from_api(error);
-            if full {
-                trouble.next = self.after_full_drive();
+        };
+        let grant = match grant {
+            Ok(grant) => grant,
+            Err(error) => {
+                let full = error == PikPakError::DriveFull;
+                let mut trouble = Trouble::from_api(error);
+                if full {
+                    trouble.next = self.after_full_drive().await;
+                }
+                return Err(trouble);
             }
-            trouble
-        })?;
+        };
+        let link = &grant.link;
         if link.own_file_id.is_some() && self.copy.is_none() {
             self.copy = Some(CopyInUse::new(&self.owner.copies_in_use));
         }
@@ -589,13 +689,23 @@ impl Attempt<'_> {
             self.item.own_copied_at = link.own_copied_at;
             self.store_item();
         }
-        Ok(link)
+        if grant.account.is_some() && grant.account != self.account {
+            self.account.clone_from(&grant.account);
+            let name = grant.account.clone().unwrap_or_default();
+            self.log.add(TransferEvent::Account, None, name);
+        }
+        Ok(grant)
     }
 
     /// A full drive gets room again when copies are deleted once their files are saved.
-    fn after_full_drive(&self) -> Next {
-        if self.owner.limits.copies() != OwnCopies::Delete {
+    async fn after_full_drive(&self) -> Next {
+        let how = self.owner.limits.copies();
+        if how != OwnCopies::Delete {
             return Next::Stop;
+        }
+        let links = Arc::clone(&self.owner.links);
+        if blocking(move || links.make_room(how)).await {
+            return Next::Now;
         }
         let in_use = self.owner.copies_in_use.load(Ordering::Relaxed);
         if in_use > usize::from(self.copy.is_some()) {
@@ -707,15 +817,47 @@ impl Attempt<'_> {
         Ok(())
     }
 
-    async fn remove_copy(&self) {
-        let copies = self.owner.limits.copies();
-        if self.item.own_file_id.is_none() || copies == OwnCopies::Keep {
-            return;
+    /// Waits, outside the gate, until the limit on downloads may be over. Whether the wait
+    /// came to its end, and not to that of an account that can go on.
+    async fn wait_for_the_limit(&mut self, waited: u32, trouble: &Trouble) -> Result<bool, End> {
+        let now = unix_now();
+        let pause = (self.owner.limit_wait)(now, waited);
+        let until = SystemTime::now() + pause;
+        let mut shown = RetryWait {
+            count: waited + 1,
+            resume_at: now + i64::try_from(pause.as_secs()).unwrap_or(0),
+            reason: trouble.message.clone(),
+            category: trouble.category,
+            http_status: None,
+            queued: false,
+        };
+        self.job.sink.set_retry(Some(shown.clone()));
+        let mut to_the_end = true;
+        while let Ok(left) = until.duration_since(SystemTime::now()) {
+            if left.is_zero() {
+                break;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(left.min(CLOCK_SLICE)) => {}
+                () = offered(&mut self.offers) => {
+                    to_the_end = false;
+                    break;
+                }
+                () = self.job.cancel.cancelled() => return Err(End::Canceled),
+            }
         }
+        shown.queued = true;
+        self.job.sink.set_retry(Some(shown));
+        self.log.retried();
+        Ok(to_the_end)
+    }
+
+    async fn remove_copy(&self) {
+        let how = self.owner.limits.copies();
         let (links, item) = (Arc::clone(&self.owner.links), self.item.clone());
-        let forever = copies == OwnCopies::Delete;
-        if let Err(error) = blocking(move || links.discard_own_copy(&item, forever)).await {
-            // The file is saved; a copy left on the drive is no reason to fail.
+        if let Err(error) = blocking(move || links.let_go(&item, how)).await {
+            // A copy left on the drive is no reason to fail, and it is tried again after the
+            // next file and when the drive is full.
             self.log.add(
                 TransferEvent::Error,
                 None,
@@ -768,6 +910,7 @@ impl Trouble {
             next: Next::Stop,
             retry_after: None,
             drop_link: false,
+            useless_copy: false,
         }
     }
 
@@ -780,8 +923,11 @@ impl Trouble {
             _ => (None, None),
         };
         let next = match &error {
+            PikPakError::DailyLimit(_) => Next::AfterLimit,
             error if error.is_permanent() => Next::Stop,
-            PikPakError::Network(_) => Next::Wait,
+            PikPakError::Network(_) | PikPakError::TooFrequent(_) | PikPakError::AccountInUse => {
+                Next::Wait
+            }
             PikPakError::Http {
                 status: 408 | 429 | 500..=599,
                 ..
@@ -793,6 +939,7 @@ impl Trouble {
             category: error.category(),
             next,
             retry_after,
+            useless_copy: matches!(error, PikPakError::CopyWithoutLink(_)),
             ..Self::new(error.to_string())
         }
     }
@@ -924,6 +1071,16 @@ fn details(item: &PikPakItem) -> JobDetails {
         duration_s: item.duration_s.map(|seconds| seconds as f64),
         thumbnail_url: item.thumbnail_url.clone(),
     }
+}
+
+/// Comes back when there is an offer; never if there cannot be one.
+async fn offered(offers: &mut Option<watch::Receiver<()>>) {
+    if let Some(offers) = offers
+        && offers.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 fn expired(link: &DownloadLink) -> bool {

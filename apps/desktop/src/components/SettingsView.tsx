@@ -21,7 +21,8 @@ interface SettingsViewProps {
   onChangeSection: (section: SettingsSection) => void;
   /** Opens the in-app browser on an account's login page. */
   onLogin: (siteId: number, accountId: number) => void;
-  onPikPakLogin: () => void;
+  /** Logs a PikPak account in; without an id, the PikPak site's selected one. */
+  onPikPakLogin: (accountId?: number) => void;
 }
 
 const PRESETS: Preset[] = ["best", "upTo1080", "upTo720", "compatibilityH264", "audioM4a", "audioMp3"];

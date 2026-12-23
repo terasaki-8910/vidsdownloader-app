@@ -292,6 +292,9 @@ fn error_reason(category: ErrorCategory, language: Language) -> &'static str {
             ErrorCategory::DriveFull => {
                 "PikPakのドライブに空きがありません（設定のPikPakで、保存後のコピーを削除できます）"
             }
+            ErrorCategory::DailyLimit => {
+                "PikPakのダウンロード上限に達しました（1日の上限は日本時間の午前1時ごろに戻ります）"
+            }
             ErrorCategory::DiskFull => "保存先の空き容量が足りません",
             ErrorCategory::Unknown => "不明なエラーが発生しました",
         },
@@ -311,6 +314,9 @@ fn error_reason(category: ErrorCategory, language: Language) -> &'static str {
             ErrorCategory::Postprocess => "Post-processing failed",
             ErrorCategory::DriveFull => {
                 "Your PikPak drive is full (Settings > PikPak can delete the copies once saved)"
+            }
+            ErrorCategory::DailyLimit => {
+                "Your PikPak account's download limit is reached (the daily limit resets around 0:00 Singapore time)"
             }
             ErrorCategory::DiskFull => "Not enough free space in the destination",
             ErrorCategory::Unknown => "An unknown error occurred",
@@ -1118,6 +1124,7 @@ mod tests {
             (ErrorCategory::Network, "Network"),
             (ErrorCategory::Postprocess, "Postprocess"),
             (ErrorCategory::DriveFull, "DriveFull"),
+            (ErrorCategory::DailyLimit, "DailyLimit"),
             (ErrorCategory::DiskFull, "DiskFull"),
             (ErrorCategory::Unknown, "Unknown"),
         ] {

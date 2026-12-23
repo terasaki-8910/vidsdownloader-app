@@ -87,8 +87,21 @@
   color: var(--ink-2);
 }
 
+/* A long reason wraps beside the warning icon instead of dropping below it. */
 .state.err {
   color: var(--danger);
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.state.err svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.state.err span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .path {

@@ -27,9 +27,10 @@
 // This is not app routing -- real navigation is plain React state. Collect-method screenshots use
 // #view=methods, #mockCollectMethods=empty, #methodsMenu=<kind>-<id>, and
 // #methodsDialog=<kind>-<id>. #pikpak=open|password|unavailable|network|partial|empty|huge opens
-// the PikPak share picker, #pikpakAccount=in starts logged in to PikPak and #pikpakRetry=1 adds
-// a download waiting to retry and one waiting for its turn (#settings=pikpak shows the
-// settings). Read once on mount.
+// the PikPak share picker, #pikpakAccount=in starts logged in to PikPak, #pikpakAccounts=<n> gives
+// PikPak n accounts of which the first two are logged in, and #pikpakRetry=1 adds downloads
+// waiting to retry and for their turn and one waiting for the daily limit to reset
+// (#settings=pikpak shows the settings). Read once on mount.
 import type { Language, Theme } from "../ipc/contract";
 
 export interface DebugHashState {
@@ -130,6 +131,8 @@ export interface DebugHashState {
   pikpak?: MockPikPak;
   /** Mock backend only: the app already has a PikPak login. */
   pikpakAccountIn?: boolean;
+  /** Mock backend only: PikPak has this many accounts, the first two logged in. */
+  pikpakAccounts?: number;
   /** Mock backend only: PikPak downloads waiting to try again (job 17, with its record) and for a turn (18). */
   pikpakRetry?: boolean;
 }
@@ -255,6 +258,8 @@ export function readDebugHash(): DebugHashState {
   const pikpak = params.get("pikpak");
   if (pikpak && (MOCK_PIKPAKS as string[]).includes(pikpak)) state.pikpak = pikpak as MockPikPak;
   if (params.get("pikpakAccount") === "in") state.pikpakAccountIn = true;
+  const pikpakAccounts = params.get("pikpakAccounts");
+  if (pikpakAccounts && /^[1-9]\d?$/.test(pikpakAccounts)) state.pikpakAccounts = Number(pikpakAccounts);
   if (params.get("pikpakRetry") === "1") state.pikpakRetry = true;
 
   return state;

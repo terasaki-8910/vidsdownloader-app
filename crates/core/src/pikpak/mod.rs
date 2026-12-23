@@ -9,9 +9,15 @@
 //! The types here are the contract between the parts built in parallel; change them only
 //! together with every part that uses them.
 
+mod accounts;
+#[cfg(test)]
+mod accounts_tests;
 mod api;
 #[cfg(test)]
 mod api_tests;
+mod copies;
+#[cfg(test)]
+mod copies_tests;
 mod gate;
 mod gcid;
 mod job;
@@ -26,8 +32,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use accounts::{AccountState, Accounts};
 pub use api::{DownloadLink, Endpoints, PikPakClient, Session, SessionStore, ShareAccess};
-pub use job::{Downloader, Limits, LinkSource};
+pub use copies::{Copies, CopyStore, OwnCopy, Quota};
+pub use job::{Downloader, Grant, Limits, LinkSource};
 pub use kind::file_kind;
 pub use listing::{FolderEntry, FolderPage, ShareFolder, TreeBatch, list_tree};
 pub use share_url::parse_share_url;
@@ -173,6 +181,8 @@ pub enum PikPakError {
     /// An API error this module has no name for.
     #[error("PikPak refused the request ({code} {error}): {message}")]
     Api {
+        /// The answer's HTTP status; 0 for an error inside a successful answer.
+        status: u16,
         code: i64,
         error: String,
         message: String,
@@ -186,6 +196,8 @@ pub enum PikPakError {
     PassCodeWrong,
     #[error("the file is no longer in the share")]
     FileGone,
+    #[error("the file is in the trash of its PikPak drive")]
+    InTrash,
     /// Without a login PikPak offers no complete file: nothing, or a shortened preview.
     #[error("log in to PikPak to download the complete file")]
     LoginRequired { preview_bytes: Option<u64> },
@@ -197,6 +209,16 @@ pub enum PikPakError {
     DriveFull,
     #[error("PikPak's daily limit for this account is reached: {0}")]
     DailyLimit(String),
+    /// The next account can take over, but only one is used at a time.
+    #[error("the limit is reached; other downloads still use this account")]
+    AccountInUse,
+    #[error("this PikPak account is registered already")]
+    KnownAccount,
+    #[error("PikPak asks for fewer requests: {0}")]
+    TooFrequent(String),
+    /// The copy is in the drive, but PikPak hands out no link for it and does not say why.
+    #[error("PikPak gives no download link for the copy in the drive ({0})")]
+    CopyWithoutLink(String),
     #[error("PikPak sent an answer that could not be read: {0}")]
     BadAnswer(String),
     #[error("canceled")]
@@ -208,14 +230,22 @@ impl PikPakError {
     /// file is gone. Everything else is worth another try.
     pub fn is_permanent(&self) -> bool {
         match self {
-            Self::Network(_) | Self::Http { .. } | Self::Api { .. } | Self::BadAnswer(_) => false,
+            Self::Network(_)
+            | Self::Http { .. }
+            | Self::Api { .. }
+            | Self::AccountInUse
+            | Self::TooFrequent(_)
+            | Self::CopyWithoutLink(_)
+            | Self::BadAnswer(_) => false,
             Self::NotAShareLink
             | Self::ShareUnavailable { .. }
             | Self::PassCodeRequired
             | Self::PassCodeWrong
             | Self::FileGone
+            | Self::InTrash
             | Self::LoginRequired { .. }
             | Self::LoginExpired
+            | Self::KnownAccount
             | Self::HumanCheck
             | Self::DriveFull
             | Self::DailyLimit(_)
@@ -231,13 +261,18 @@ impl PikPakError {
             Self::ShareUnavailable { .. }
             | Self::PassCodeRequired
             | Self::PassCodeWrong
-            | Self::FileGone => ErrorCategory::Unavailable,
-            Self::LoginRequired { .. } | Self::LoginExpired | Self::HumanCheck => {
-                ErrorCategory::LoginRequired
-            }
-            Self::DailyLimit(_) => ErrorCategory::RateLimited,
+            | Self::FileGone
+            | Self::InTrash => ErrorCategory::Unavailable,
+            Self::LoginRequired { .. }
+            | Self::LoginExpired
+            | Self::KnownAccount
+            | Self::HumanCheck => ErrorCategory::LoginRequired,
+            Self::DailyLimit(_) | Self::AccountInUse => ErrorCategory::DailyLimit,
+            Self::TooFrequent(_) => ErrorCategory::RateLimited,
             Self::DriveFull => ErrorCategory::DriveFull,
-            Self::Api { .. } | Self::BadAnswer(_) | Self::Canceled => ErrorCategory::Unknown,
+            Self::Api { .. } | Self::CopyWithoutLink(_) | Self::BadAnswer(_) | Self::Canceled => {
+                ErrorCategory::Unknown
+            }
         }
     }
 }

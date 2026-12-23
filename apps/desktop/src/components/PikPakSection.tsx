@@ -1,10 +1,11 @@
 // Settings > PikPak: how many files and connections at once, what happens to the copy in the
-// user's own drive, and the app's PikPak login.
+// user's own drive, and the app's PikPak accounts.
 import { useId } from "react";
 import type { PikPakOwnCopies, PikPakSettings } from "../ipc/contract";
 import { useT } from "../i18n/I18nContext";
 import { usePikPak } from "../state/PikPakContext";
 import { useSettings } from "../state/SettingsContext";
+import { PikPakAccounts } from "./PikPakAccounts";
 import styles from "./SettingsView.module.css";
 
 const PARALLEL_FILES = [1, 2, 3, 4, 5];
@@ -13,7 +14,7 @@ const OWN_COPIES: PikPakOwnCopies[] = ["keep", "trash", "delete"];
 /** All PikPak downloads together never open more than this. */
 const MAX_CONNECTIONS = 16;
 
-export function PikPakSection({ onLogin }: { onLogin: () => void }) {
+export function PikPakSection({ onLogin }: { onLogin: (accountId?: number) => void }) {
   const t = useT();
   const filesId = useId();
   const connectionsId = useId();
@@ -21,7 +22,7 @@ export function PikPakSection({ onLogin }: { onLogin: () => void }) {
   const copiesId = useId();
   const copiesNoteId = useId();
   const { settings, updateSettings } = useSettings();
-  const { account, signOut } = usePikPak();
+  const { account } = usePikPak();
   if (!settings) return null;
 
   const pikpak = settings.pikpak;
@@ -92,21 +93,7 @@ export function PikPakSection({ onLogin }: { onLogin: () => void }) {
         </p>
       </div>
 
-      {account && (
-        <div className={styles.field}>
-          <div className={styles.fieldLabel}>{text.account}</div>
-          <div className={styles.accountLine}>
-            <span>{account.signedIn ? text.signedIn : text.signedOut}</span>
-            <button
-              type="button"
-              className={styles.secondaryButton}
-              onClick={account.signedIn ? () => void signOut() : onLogin}
-            >
-              {account.signedIn ? t.common.logout : t.common.login}
-            </button>
-          </div>
-        </div>
-      )}
+      {account && <PikPakAccounts account={account} onLogin={onLogin} />}
     </div>
   );
 }

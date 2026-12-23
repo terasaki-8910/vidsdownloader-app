@@ -24,23 +24,21 @@ const FILE_INFO: &str = "/api/drive/v1/share/file_info";
 const RESTORE: &str = "/api/drive/v1/share/restore";
 const OWN: &str = "/api/drive/v1/files/own1";
 const TASK: &str = "/api/drive/v1/tasks/task1";
-const TRASH: &str = "/api/drive/v1/files:batchTrash";
-const DELETE: &str = "/api/drive/v1/files:batchDelete";
 const MEDIA: &str = "/media/stream";
 
 #[derive(Clone)]
-struct Hit {
+pub(in crate::pikpak) struct Hit {
     method: String,
-    path: String,
-    query: HashMap<String, String>,
+    pub(in crate::pikpak) path: String,
+    pub(in crate::pikpak) query: HashMap<String, String>,
     headers: HashMap<String, String>,
-    body: Value,
+    pub(in crate::pikpak) body: Value,
     /// 1 for the first request to this path.
     n: usize,
     base: String,
 }
 
-struct Answer {
+pub(in crate::pikpak) struct Answer {
     status: u16,
     body: String,
     headers: Vec<(&'static str, String)>,
@@ -53,7 +51,7 @@ impl Answer {
     }
 }
 
-fn status(status: u16, body: Value) -> Answer {
+pub(in crate::pikpak) fn status(status: u16, body: Value) -> Answer {
     Answer {
         status,
         body: body.to_string(),
@@ -61,11 +59,11 @@ fn status(status: u16, body: Value) -> Answer {
     }
 }
 
-fn ok(body: Value) -> Answer {
+pub(in crate::pikpak) fn ok(body: Value) -> Answer {
     status(200, body)
 }
 
-struct Fake {
+pub(in crate::pikpak) struct Fake {
     base: String,
     hits: Arc<Mutex<Vec<Hit>>>,
     server: Arc<Server>,
@@ -74,7 +72,9 @@ struct Fake {
 
 impl Fake {
     /// `handler` answers a request; `None` leaves it to the usual captcha and token answers.
-    fn start(mut handler: impl FnMut(&Hit) -> Option<Answer> + Send + 'static) -> Self {
+    pub(in crate::pikpak) fn start(
+        mut handler: impl FnMut(&Hit) -> Option<Answer> + Send + 'static,
+    ) -> Self {
         let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
         let base = format!("http://{}", server.server_addr().to_ip().unwrap());
         let hits: Arc<Mutex<Vec<Hit>>> = Arc::default();
@@ -139,11 +139,20 @@ impl Fake {
         hits.iter().filter(|h| h.path == path).cloned().collect()
     }
 
+    pub(in crate::pikpak) fn last_login(&self) -> String {
+        let hits = self.hits.lock().unwrap();
+        hits.last().unwrap().headers["authorization"].clone()
+    }
+
+    pub(in crate::pikpak) fn requests(&self) -> usize {
+        self.hits.lock().unwrap().len()
+    }
+
     fn count(&self, path: &str) -> usize {
         self.hits(path).len()
     }
 
-    fn endpoints(&self) -> Endpoints {
+    pub(in crate::pikpak) fn endpoints(&self) -> Endpoints {
         Endpoints {
             api: format!("{}/api", self.base),
             user: format!("{}/user", self.base),
@@ -174,7 +183,13 @@ impl Drop for Fake {
 
 fn client(endpoints: Endpoints, store: &Arc<MemoryStore>) -> PikPakClient {
     let store: Arc<dyn SessionStore> = store.clone();
-    PikPakClient::new(endpoints, "device-1".to_owned(), store).with_tick(TICK)
+    PikPakClient::new(
+        endpoints,
+        "device-1".to_owned(),
+        store,
+        Copies::new(Arc::<MemoryCopies>::default()),
+    )
+    .with_tick(TICK)
 }
 
 /// A host that closes every connection at once.
@@ -195,10 +210,10 @@ fn tokens(n: usize) -> Value {
 }
 
 #[derive(Default)]
-struct MemoryStore(Mutex<Option<Session>>);
+pub(in crate::pikpak) struct MemoryStore(Mutex<Option<Session>>);
 
 impl MemoryStore {
-    fn with(session: Session) -> Arc<Self> {
+    pub(in crate::pikpak) fn with(session: Session) -> Arc<Self> {
         Arc::new(Self(Mutex::new(Some(session))))
     }
 
@@ -223,7 +238,22 @@ impl SessionStore for MemoryStore {
     }
 }
 
-fn session(lifetime: i64) -> Session {
+/// The list of copies, kept for a second client as a restart of the app would.
+#[derive(Default)]
+pub(in crate::pikpak) struct MemoryCopies(pub Mutex<Vec<OwnCopy>>);
+
+impl CopyStore for MemoryCopies {
+    fn load(&self) -> Vec<OwnCopy> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn save(&self, copies: &[OwnCopy]) -> Result<(), String> {
+        *self.0.lock().unwrap() = copies.to_vec();
+        Ok(())
+    }
+}
+
+pub(in crate::pikpak) fn session(lifetime: i64) -> Session {
     Session {
         access_token: "access-0".to_owned(),
         refresh_token: "refresh-0".to_owned(),
@@ -232,7 +262,7 @@ fn session(lifetime: i64) -> Session {
     }
 }
 
-fn item() -> PikPakItem {
+pub(in crate::pikpak) fn item() -> PikPakItem {
     PikPakItem {
         share_id: "share1".to_owned(),
         file_id: "file1".to_owned(),
@@ -611,15 +641,15 @@ fn signing_in_stores_the_session_and_signing_out_removes_it() {
     let store = Arc::new(MemoryStore::default());
     let client = fake.client(&store);
     assert!(!client.signed_in());
-    assert_eq!(client.sign_in("  "), Err(PikPakError::LoginExpired));
+    assert_eq!(client.trade("  "), Err(PikPakError::LoginExpired));
     assert_eq!(fake.count(TOKEN), 0);
-    client.sign_in(" \"pasted-token\" ").unwrap();
+    client.sign_in(client.trade(" \"pasted-token\" ").unwrap());
     assert_eq!(fake.hits(TOKEN)[0].body["refresh_token"], "pasted-token");
     assert!(client.signed_in());
     let stored = store.get().unwrap();
     assert_eq!(stored.user_id, "user1");
     // A token that is refused leaves the login that works.
-    assert_eq!(client.sign_in("bad"), Err(PikPakError::LoginExpired));
+    assert_eq!(client.trade("bad"), Err(PikPakError::LoginExpired));
     assert_eq!(store.get(), Some(stored));
     client.sign_out();
     assert!(!client.signed_in());
@@ -758,6 +788,9 @@ fn restored() -> Value {
 }
 
 fn link(client: &PikPakClient, item: &PikPakItem) -> Result<DownloadLink, PikPakError> {
+    if client.signed_in() {
+        client.remember_copy(item);
+    }
     client.link(item, &CancelToken::new())
 }
 
@@ -1010,7 +1043,6 @@ fn a_copy_already_made_is_not_made_again() {
             1..=4 => status(500, json!({})),
             _ => ok(own_file("https://dl.example/own")),
         }),
-        TRASH => Some(ok(json!({}))),
         _ => None,
     });
     let client = fake.signed_in();
@@ -1020,70 +1052,6 @@ fn a_copy_already_made_is_not_made_again() {
     ));
     assert!(link(&client, &item()).is_ok());
     assert_eq!(fake.count(RESTORE), 1);
-
-    client.discard_own_copy(&copied(None), false).unwrap();
-    let trash = &fake.hits(TRASH)[0];
-    assert_eq!(trash.method, "POST");
-    assert_eq!(trash.body, json!({ "ids": ["own1"] }));
-    // The trashed copy is forgotten.
-    link(&client, &item()).unwrap();
-    assert_eq!(fake.count(RESTORE), 2);
-}
-
-/// An item whose copy in the drive the app made at this time.
-fn copied(at: Option<i64>) -> PikPakItem {
-    PikPakItem {
-        own_file_id: Some("own1".to_owned()),
-        own_copied_at: at,
-        ..item()
-    }
-}
-
-#[test]
-fn only_a_copy_the_app_made_is_deleted_for_good() {
-    const MADE: i64 = 1_893_553_445;
-    let drive = |file: Value| {
-        Fake::start(move |hit| match hit.path.as_str() {
-            OWN => Some(ok(file.clone())),
-            TRASH | DELETE => Some(ok(json!({}))),
-            _ => None,
-        })
-    };
-    let made = drive(json!({ "created_time": "2030-01-02T12:04:03.123+09:00" }));
-    let client = made.signed_in();
-    client.discard_own_copy(&copied(Some(MADE)), true).unwrap();
-    assert_eq!(made.hits(DELETE)[0].body, json!({ "ids": ["own1"] }));
-    assert_eq!(made.count(TRASH), 0);
-    // Without the time of the copy, or the file's own, the trash keeps it recoverable.
-    client.discard_own_copy(&copied(None), true).unwrap();
-    assert_eq!((made.count(DELETE), made.count(TRASH)), (1, 1));
-    let undated = drive(json!({}));
-    let client = undated.signed_in();
-    client.discard_own_copy(&copied(Some(MADE)), true).unwrap();
-    assert_eq!((undated.count(DELETE), undated.count(TRASH)), (0, 1));
-
-    // Older than the copy: the user's own file, which is left alone.
-    let older = drive(json!({ "created_time": "2030-01-01T03:04:05Z" }));
-    let result = older
-        .signed_in()
-        .discard_own_copy(&copied(Some(MADE)), true);
-    assert!(
-        matches!(result, Err(PikPakError::BadAnswer(_))),
-        "{result:?}"
-    );
-    assert_eq!((older.count(DELETE), older.count(TRASH)), (0, 0));
-}
-
-#[test]
-fn trashing_needs_a_login() {
-    let fake = Fake::start(|_| None);
-    assert_eq!(
-        fake.anonymous().discard_own_copy(&copied(None), false),
-        Err(PikPakError::LoginRequired {
-            preview_bytes: None,
-        })
-    );
-    assert_eq!(fake.count(TRASH), 0);
 }
 
 fn restore_answering(restore: fn() -> Answer, task: Value) -> Fake {
@@ -1298,7 +1266,7 @@ fn no_secret_appears_in_debug_or_error_text() {
     let store = MemoryStore::with(session);
     let client = fake.client(&store);
     let error = client.list_page(&access, "", "").unwrap_err();
-    let refused = client.sign_in("SECRET-pasted").unwrap_err();
+    let refused = client.trade("SECRET-pasted").unwrap_err();
     let shown = format!("{error} {error:?} {refused} {refused:?}");
     assert!(shown.contains("https://dl.example/x"), "{shown}");
     assert!(!shown.contains("SECRET"), "{shown}");

@@ -455,6 +455,7 @@ pub async fn jobs_remove(
     let partial_files = pikpak::partial_files(&state.store, &ids);
     let outcome = remove_rows_and_saved_videos(&state.store, &state.queue, &ids).await?;
     pikpak::discard_partial_files(&partial_files, &outcome.removed);
+    state.pikpak.clean_up_copies(&state.store);
     if outcome.erased_job_ids.is_empty() {
         return Ok(());
     }

@@ -14,6 +14,8 @@ const MAX_LINES: i64 = 300;
 pub enum TransferEvent {
     Started,
     LinkRefreshed,
+    /// The account the file is downloaded with from here on; its name is the message.
+    Account,
     Error,
     Retry,
     Restarted,

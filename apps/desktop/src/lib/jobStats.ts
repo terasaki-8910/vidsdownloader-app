@@ -9,6 +9,11 @@ export interface JobCounts {
   done: number;
 }
 
+/** Waiting, for hours, until PikPak's limit is over: nothing is lost if the app closes. */
+export function waitsForLimit(job: JobRow): boolean {
+  return job.retry?.category === "DailyLimit" && !job.retry.queued;
+}
+
 /** The four buckets shown in the Downloads title summary (matches the round 3 mock). */
 export function summarizeJobs(jobs: JobRow[]): JobCounts {
   const counts: JobCounts = { progressing: 0, waiting: 0, failed: 0, done: 0 };
@@ -17,7 +22,8 @@ export function summarizeJobs(jobs: JobRow[]): JobCounts {
       case "Probing":
       case "Downloading":
       case "PostProcessing":
-        counts.progressing++;
+        if (waitsForLimit(job)) counts.waiting++;
+        else counts.progressing++;
         break;
       case "Queued":
       case "Ready":

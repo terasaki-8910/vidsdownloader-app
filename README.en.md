@@ -19,6 +19,7 @@ Installers and update files live in a separate repository,
 - Signing in to sites in the in-app browser and downloading with that login (cookies never reach
   the app's own UI webview)
 - Collecting video URLs from listing pages through user-editable rules; no site-specific code
+  except for PikPak share links
 - For pages yt-dlp cannot read, a hidden window opens the page and looks for the media it loads
   (m3u8, mpd, mp4, webm)
 - niconico comments and bilibili danmaku, with or without the video
@@ -28,7 +29,7 @@ Installers and update files live in a separate repository,
 ## Boundaries
 
 - yt-dlp, ffmpeg and Deno are downloaded on first run and verified by SHA-256; never taken from PATH
-- No DRM circumvention, and nothing that defeats paywalls or access controls
+- No DRM circumvention
 - External pages opened in the in-app browser never get IPC
 - Per-job cookie files are temporary and deleted afterwards; a user's own cookies.txt is never modified
 

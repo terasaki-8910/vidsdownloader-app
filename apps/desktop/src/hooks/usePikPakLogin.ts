@@ -69,14 +69,26 @@ export function usePikPakLogin({ view, showView, onNeedsSettings }: PikPakLoginO
     return () => clearTimeout(timer);
   }, [browser.mode]);
 
-  /** `selected` is given by the picker, whose share is then held for after the login. */
-  return async function loginToPikPak(selected?: string[]) {
+  /**
+   * `selected` is given by the picker, whose share is then held for after the login.
+   * `accountId` names the account to log in; without it, the site's selected one.
+   */
+  return async function loginToPikPak(selected?: string[], accountId?: number) {
     const share = selected ? holdShare(selected) : null;
     try {
       const site =
         sites.find((candidate) => candidate.domains.includes(PIKPAK_DOMAIN)) ??
         (await ipc.call("site_add", { url: `https://${PIKPAK_DOMAIN}/` }));
-      const account = selectedAccount(site);
+      let account = selectedAccount(site);
+      if (accountId !== undefined) {
+        // An account added a moment ago may not be in `sites` of this render yet.
+        account =
+          site.accounts.find((candidate) => candidate.id === accountId) ??
+          (await ipc.call("sites_list", {}))
+            .flatMap((candidate) => candidate.accounts)
+            .find((candidate) => candidate.id === accountId) ??
+          null;
+      }
       if (!account || account.method.kind !== "inApp") {
         releaseShare(null);
         onNeedsSettings();

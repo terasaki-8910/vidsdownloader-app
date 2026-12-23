@@ -35,7 +35,7 @@ import { ipc, usesMockIpc } from "../ipc";
 import { useT } from "../i18n/I18nContext";
 import type { Translations } from "../i18n/types";
 import { IMAGES_SHAPE, PLAYED_SHAPE } from "../lib/collect";
-import { isPikPakShareUrl, PIKPAK_LOGIN_MISSING } from "../lib/pikpak";
+import { isPikPakShareUrl, PIKPAK_LOGIN_KNOWN, PIKPAK_LOGIN_MISSING } from "../lib/pikpak";
 import { usePikPak } from "../state/PikPakContext";
 import {
   NO_FILTER,
@@ -1227,7 +1227,13 @@ ${collect.shape}` : null;
   const loginSiteName = site?.name ?? (browser.url ? safeHost(browser.url) : "");
   const message =
     localError ??
-    (browserError === PIKPAK_LOGIN_MISSING ? t.pikpak.loginMissing : browserError ? t.browser.failed(browserError) : null);
+    (browserError === PIKPAK_LOGIN_MISSING
+      ? t.pikpak.loginMissing
+      : browserError === PIKPAK_LOGIN_KNOWN
+        ? t.pikpak.loginKnown
+        : browserError
+          ? t.browser.failed(browserError)
+          : null);
 
   // The chips under the head: one per condition that is set, each removes its condition.
   const filterChips: { key: string; label: string; remove: () => void }[] = [];

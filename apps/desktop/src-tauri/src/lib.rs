@@ -65,8 +65,8 @@ use crate::login_import::{firefox_import, firefox_profiles_info};
 use crate::methods::{method_delete, method_rename, method_set_options, methods_list};
 use crate::models::Settings;
 use crate::pikpak::{
-    PikPakState, job_transfer_log, pikpak_account, pikpak_close, pikpak_enqueue, pikpak_open,
-    pikpak_sign_out,
+    PikPakState, job_transfer_log, pikpak_account, pikpak_account_move, pikpak_close,
+    pikpak_enqueue, pikpak_open, pikpak_quota, pikpak_sign_out,
 };
 use crate::saved_pages::{saved_page_add, saved_page_list, saved_page_remove, saved_page_rename};
 use crate::site_probe::site_probe;
@@ -102,8 +102,8 @@ fn initialize(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn Error>> {
         store.set_setting("app", &settings)?;
     }
 
-    let pikpak = PikPakState::new(app.handle(), &store, &data_dir, settings.pikpak);
     let store = Arc::new(Mutex::new(store));
+    let pikpak = PikPakState::new(app.handle(), &store, &data_dir, settings.pikpak);
     let tools = Arc::new(ToolManager::new(data_dir.join("tools")));
     let browser_root = data_dir.join("browser");
     fs::create_dir_all(&browser_root)?;
@@ -150,6 +150,7 @@ fn initialize(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn Error>> {
     let notify_events = queue.subscribe();
     let notify_queue = queue.clone();
     let sources = Arc::new(SourceManager::new(app.handle().clone()));
+    pikpak.clean_up_copies(&store);
 
     app.manage(AppState {
         settings: Mutex::new(settings),
@@ -285,6 +286,8 @@ pub fn run() {
             source_set_options,
             source_delete,
             pikpak_account,
+            pikpak_account_move,
+            pikpak_quota,
             pikpak_sign_out,
             pikpak_open,
             pikpak_close,

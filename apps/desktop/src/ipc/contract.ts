@@ -29,6 +29,7 @@ export type ErrorCategory =
   | "Network"
   | "Postprocess"
   | "DriveFull"
+  | "DailyLimit"
   | "DiskFull"
   | "Unknown";
 
@@ -278,17 +279,37 @@ export interface PikPakListing {
   saveFolder: string[];
 }
 
+/** The app's PikPak logins: the accounts of the built-in PikPak site. */
 export interface PikPakAccount {
+  /** A login for at least one account. */
   signedIn: boolean;
+  /**
+   * In the order downloads use them; `id` is the site account's id (its label is the site's).
+   * `current` marks the one downloads use now, at most one.
+   */
+  accounts: { id: number; signedIn: boolean; current: boolean }[];
+}
+
+/** What PikPak says an account has left, in bytes; null where it does not say. */
+export interface PikPakQuota {
+  downloadLeft: number | null;
+  downloadLimit: number | null;
+  /** False when only the monthly limit applies (Premium). */
+  daily: boolean;
+  driveUsed: number | null;
+  driveLimit: number | null;
 }
 
 /** One line of a job's download record. */
 export interface TransferLogEntry {
   /** Unix seconds. */
   at: number;
-  kind: "started" | "linkRefreshed" | "error" | "retry" | "restarted" | "verified" | "finished" | "stopped";
+  kind: "started" | "linkRefreshed" | "error" | "retry" | "restarted" | "verified" | "finished" | "stopped" | "account";
   httpStatus: number | null;
-  /** English, without URLs or tokens; empty when the kind says it all. */
+  /**
+   * English, without URLs or tokens; empty when the kind says it all. For "account": the label
+   * of the account the file is downloaded with from here on.
+   */
   message: string;
   downloadedBytes: number;
   totalBytes: number | null;
@@ -706,10 +727,14 @@ export interface Commands {
     };
     result: number[];
   };
-  /** Whether the app holds a PikPak login (read from the in-app browser by login_finish). */
+  /** The app's PikPak logins (read from the in-app browser by login_finish). */
   pikpak_account: { args: Record<string, never>; result: PikPakAccount };
-  /** Forgets the app's PikPak login. Emits "pikpak-account". */
-  pikpak_sign_out: { args: Record<string, never>; result: null };
+  /** Forgets one account's PikPak login. Emits "pikpak-account". */
+  pikpak_sign_out: { args: { accountId: number }; result: null };
+  /** Swaps the account with its neighbour in the order of use. Emits "sites-updated" and "pikpak-account". */
+  pikpak_account_move: { args: { accountId: number; up: boolean }; result: null };
+  /** Asks PikPak what the account has left; takes a second or more and can reject. */
+  pikpak_quota: { args: { accountId: number }; result: PikPakQuota };
   /**
    * Opens a PikPak share link and starts reading its whole folder tree; the files arrive as
    * "pikpak-listing" events, which can start before this resolves. Never rejects for a share

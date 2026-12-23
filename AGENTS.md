@@ -42,7 +42,7 @@ React + Vite + TypeScript for the app UI, pnpm, SQLite. Before Tauri work read
 - Cookies never reach the app's webview. Per-job cookie files are temporary,
   user-readable only, and deleted after the job; a user's own cookies.txt is never
   modified.
-- No DRM circumvention and nothing that defeats paywalls or access controls.
+- No DRM circumvention.
 - No site-specific code compiled into the app; site knowledge lives in yt-dlp and in
   user-editable rules. One exception: PikPak shares (SPEC Decisions 2026-12-23).
 

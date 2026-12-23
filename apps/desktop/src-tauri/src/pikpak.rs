@@ -8,28 +8,37 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use vids_core::executor::JobOptions;
 use vids_core::page_images::BROWSER_USER_AGENT;
 use vids_core::pikpak::{
-    self, Downloader, Endpoints, FileKind, Limits, PikPakClient, PikPakError, PikPakItem,
-    SITE_NAME, Session, SessionStore, ShareFile, ShareRef,
+    self, Accounts, Copies, CopyStore, Downloader, Endpoints, FileKind, Limits, OwnCopy,
+    PikPakClient, PikPakError, PikPakItem, Quota, SITE_NAME, Session, SessionStore, ShareFile,
+    ShareRef,
 };
 use vids_core::queue::{CancelToken, JobDetails, JobId};
-use vids_core::store::{Store, TransferLogEntry};
+use vids_core::store::{JobFilter, Store, TransferLogEntry};
 use vids_core::transfer::Http;
+use vids_core::types::JobState;
 
 use crate::browser::write_private_file;
 use crate::commands::job_options;
 use crate::models::{PikPakSettings, Preset};
-use crate::sites;
+use crate::sites::{self, Site};
 use crate::state::{AppState, TARGET_OS, lock_recover};
 
 /// The folder below the download folder that holds every share's files.
 const SAVE_FOLDER: &str = "PikPak";
 const DEVICE_ID_SETTING: &str = "pikpak_device_id";
+/// The copies in the user's own drive that are not known to be gone.
+const COPIES_SETTING: &str = "pikpak_copies";
 /// The error of a login that ends without one; the UI has its own text for it.
 const LOGIN_MISSING: &str = "pikpak-login-missing";
+/// The error of a login to a PikPak account that is registered already.
+const LOGIN_KNOWN: &str = "pikpak-login-known";
+/// The login on disk is this name and the account's id. Until 0.1.26 there was one login, and
+/// the file had no id.
+const LOGIN_FILE: &str = "pikpak-login";
 /// Listings kept at once. The picker shows one; older ones were left behind by a reload.
 const MAX_LISTINGS: usize = 4;
 /// Files one request can queue.
@@ -37,7 +46,9 @@ const MAX_FILES: usize = 10_000;
 
 /// Everything PikPak-related the app keeps while it runs.
 pub struct PikPakState {
-    client: Arc<PikPakClient>,
+    accounts: Arc<Accounts>,
+    /// Makes the client of an account.
+    open: Box<dyn Fn(i64) -> PikPakClient + Send + Sync>,
     limits: Arc<Limits>,
     listings: Mutex<Listings>,
 }
@@ -129,41 +140,114 @@ struct ListingEvent {
     files: Vec<FileView>,
 }
 
+/// The app's PikPak logins; the payload of "pikpak-account".
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountsView {
+    signed_in: bool,
+    /// In the order of use.
+    accounts: Vec<AccountView>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AccountView {
+struct AccountView {
+    id: i64,
     signed_in: bool,
+    current: bool,
 }
 
 impl PikPakState {
-    pub fn new(app: &AppHandle, store: &Store, data_dir: &Path, settings: PikPakSettings) -> Self {
-        let device_id = store
-            .get_setting::<String>(DEVICE_ID_SETTING)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| {
-                let id = pikpak::new_device_id();
-                if let Err(error) = store.set_setting(DEVICE_ID_SETTING, &id) {
-                    eprintln!("could not store the PikPak device id: {error}");
-                }
-                id
-            });
-        let sessions = SessionFile {
-            path: data_dir.join("pikpak-login"),
-            app: app.clone(),
+    pub fn new(
+        app: &AppHandle,
+        store: &Arc<Mutex<Store>>,
+        data_dir: &Path,
+        settings: PikPakSettings,
+    ) -> Self {
+        let device_id = {
+            let store = lock_recover(store);
+            store
+                .get_setting::<String>(DEVICE_ID_SETTING)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    let id = pikpak::new_device_id();
+                    if let Err(error) = store.set_setting(DEVICE_ID_SETTING, &id) {
+                        eprintln!("could not store the PikPak device id: {error}");
+                    }
+                    id
+                })
         };
-        Self {
-            client: Arc::new(PikPakClient::new(
-                endpoints(),
-                device_id,
-                Arc::new(sessions),
-            )),
+        if let Err(error) = give_old_login_to_an_account(&lock_recover(store), data_dir) {
+            eprintln!("could not take over the PikPak login: {error}");
+        }
+        let copies = Copies::new(Arc::new(CopyList(Arc::clone(store))));
+        let guest = PikPakClient::new(
+            endpoints(),
+            device_id.clone(),
+            Arc::new(NoSession),
+            Arc::clone(&copies),
+        );
+        let accounts = Accounts::new(Arc::new(guest), Arc::clone(&copies), {
+            let app = app.clone();
+            move || report_accounts(&app)
+        });
+        let open = {
+            let (app, data_dir) = (app.clone(), data_dir.to_owned());
+            move |id| {
+                let session = SessionFile {
+                    path: login_file(&data_dir, id),
+                    app: app.clone(),
+                };
+                let copies = Arc::clone(&copies);
+                PikPakClient::new(endpoints(), device_id.clone(), Arc::new(session), copies)
+            }
+        };
+        let state = Self {
+            accounts: Arc::new(accounts),
+            open: Box::new(open),
             limits: Arc::new(Limits::new(
                 settings.parallel_files,
                 settings.connections_per_file,
                 settings.own_copies,
             )),
             listings: Mutex::default(),
+        };
+        let sites = sites::list_sites(&lock_recover(store));
+        match sites {
+            Ok(sites) => state.take_accounts(&sites),
+            Err(error) => eprintln!("could not read the PikPak accounts: {error}"),
+        }
+        state
+    }
+
+    /// Takes over which accounts the PikPak site has, their names and their order.
+    pub fn take_accounts(&self, sites: &[Site]) {
+        if let Some(site) = sites.iter().find(|site| site.name == SITE_NAME) {
+            let accounts = site.accounts.iter();
+            self.accounts.set(
+                accounts
+                    .map(|account| (account.id, account.label.clone()))
+                    .collect(),
+                &self.open,
+            );
+        }
+    }
+
+    fn accounts_view(&self) -> AccountsView {
+        let accounts: Vec<AccountView> = self
+            .accounts
+            .states()
+            .into_iter()
+            .map(|account| AccountView {
+                id: account.id,
+                signed_in: account.signed_in,
+                current: account.current,
+            })
+            .collect();
+        AccountsView {
+            signed_in: accounts.iter().any(|account| account.signed_in),
+            accounts,
         }
     }
 
@@ -171,12 +255,25 @@ impl PikPakState {
     pub fn downloader(&self, store: Arc<Mutex<Store>>) -> Downloader {
         let headers = vec![("Referer".to_owned(), "https://mypikpak.com/".to_owned())];
         Downloader::new(
-            Arc::clone(&self.client) as Arc<dyn pikpak::LinkSource>,
+            Arc::clone(&self.accounts) as Arc<dyn pikpak::LinkSource>,
             store,
             Http::new(BROWSER_USER_AGENT, headers),
             Arc::clone(&self.limits),
             TARGET_OS,
         )
+    }
+
+    /// Removes, in the background, the copies in the user's drive that no download needs:
+    /// their row was removed, or the app was closed or PikPak failed before they were gone.
+    pub fn clean_up_copies(&self, store: &Arc<Mutex<Store>>) {
+        let (accounts, store) = (Arc::clone(&self.accounts), Arc::clone(store));
+        let how = self.limits.copies();
+        tauri::async_runtime::spawn_blocking(move || {
+            accounts.keep_needed(|| unfinished_files(&store));
+            if let Err(error) = accounts.remove_copies(how) {
+                eprintln!("could not remove a copy on PikPak: {error}");
+            }
+        });
     }
 
     /// Applies changed settings, to running downloads too.
@@ -188,12 +285,13 @@ impl PikPakState {
         );
     }
 
-    /// Takes over the login of the page at `page_url`, shown in the login browser. PikPak's
+    /// Takes over, for an account, the login of the page shown in the login browser. PikPak's
     /// web client keeps it in the page's storage, and the token in it works once, so the
     /// browser's copy is removed: from here on only the app renews it.
     pub async fn import_login(
         &self,
         browser: &crate::browser::BrowserManager,
+        account_id: i64,
         domains: &[String],
     ) -> Result<(), String> {
         let on_pikpak = browser
@@ -220,26 +318,26 @@ impl PikPakState {
         let Some(token) = found.as_str().filter(|token| !token.is_empty()) else {
             return Err(LOGIN_MISSING.to_owned());
         };
-        let (client, token) = (Arc::clone(&self.client), token.to_owned());
-        blocking(move || client.sign_in(&token))
-            .await?
-            .map_err(|error| match error {
-                PikPakError::LoginExpired => LOGIN_MISSING.to_owned(),
-                error => error.to_string(),
-            })?;
-        browser
-            .execute(&format!("localStorage.removeItem({key})"))
-            .await
-            .map(|_| ())
-            // The app is logged in already; the page's token no longer works anyway.
-            .or_else(|error| {
+        let (accounts, token) = (Arc::clone(&self.accounts), token.to_owned());
+        let result = blocking(move || accounts.sign_in(account_id, &token)).await?;
+        let known = result == Err(PikPakError::KnownAccount);
+        if result.is_ok() || known {
+            // The page's token no longer works. For another account the login page is needed.
+            let reload = if known { "; location.reload()" } else { "" };
+            let forget = format!("localStorage.removeItem({key}){reload}");
+            if let Err(error) = browser.execute(&forget).await {
                 eprintln!("could not remove the page's PikPak login: {error}");
-                Ok(())
-            })
+            }
+        }
+        result.map_err(|error| match error {
+            PikPakError::LoginExpired => LOGIN_MISSING.to_owned(),
+            PikPakError::KnownAccount => LOGIN_KNOWN.to_owned(),
+            error => error.to_string(),
+        })
     }
 
-    pub fn sign_out(&self) {
-        self.client.sign_out();
+    pub fn sign_out(&self, account_id: i64) {
+        self.accounts.sign_out(account_id);
     }
 
     fn listing(&self, token: &str) -> Option<Arc<Listing>> {
@@ -415,29 +513,91 @@ fn page_url(share_id: &str, file: &ShareFile) -> String {
     url
 }
 
-#[tauri::command]
-pub async fn pikpak_account(state: State<'_, AppState>) -> Result<AccountView, String> {
-    Ok(AccountView {
-        signed_in: state.pikpak.client.signed_in(),
-    })
+/// Tells the UI which accounts have a login and which one is in use.
+pub fn report_accounts(app: &AppHandle) {
+    // While the app starts nobody listens yet.
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if let Err(error) = app.emit("pikpak-account", state.pikpak.accounts_view()) {
+        eprintln!("could not report the PikPak logins: {error}");
+    }
+}
+
+fn login_file(data_dir: &Path, account_id: i64) -> PathBuf {
+    data_dir.join(format!("{LOGIN_FILE}-{account_id}"))
+}
+
+/// Gives the one login of earlier versions to the account that logged in last, which is then
+/// used first.
+fn give_old_login_to_an_account(store: &Store, data_dir: &Path) -> Result<(), String> {
+    let old = data_dir.join(LOGIN_FILE);
+    if !old.is_file() {
+        return Ok(());
+    }
+    let site = sites::list_sites(store)?
+        .into_iter()
+        .find(|site| site.name == SITE_NAME)
+        .ok_or_else(|| "there is no PikPak site".to_owned())?;
+    let logged_in = site
+        .accounts
+        .iter()
+        .filter(|account| account.cookie_count.is_some())
+        .max_by_key(|account| account.updated_at)
+        .map(|account| account.id);
+    let account_id = logged_in
+        .or(site.selected_account_id)
+        .or_else(|| site.accounts.first().map(|account| account.id))
+        .ok_or_else(|| "the PikPak site has no account".to_owned())?;
+    fs::rename(&old, login_file(data_dir, account_id)).map_err(|error| error.to_string())?;
+    sites::put_account_first(store, account_id, unix_now())
 }
 
 #[tauri::command]
-pub async fn pikpak_sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.pikpak.sign_out();
+pub async fn pikpak_account(state: State<'_, AppState>) -> Result<AccountsView, String> {
+    Ok(state.pikpak.accounts_view())
+}
+
+#[tauri::command]
+pub async fn pikpak_sign_out(
+    account_id: i64,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.pikpak.sign_out(account_id);
     // The site list says "logged in" by the same login.
-    {
-        let store = lock_recover(&state.store);
-        for site in sites::list_sites(&store)? {
-            if site.name != SITE_NAME {
-                continue;
-            }
-            for account in site.accounts {
-                sites::set_account_cookie_status(&store, account.id, None, None, unix_now())?;
-            }
-        }
-    }
+    sites::set_account_cookie_status(
+        &lock_recover(&state.store),
+        account_id,
+        None,
+        None,
+        unix_now(),
+    )?;
     crate::account_commands::emit_sites(&app, &state)
+}
+
+#[tauri::command]
+pub async fn pikpak_account_move(
+    account_id: i64,
+    up: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    sites::move_account(&lock_recover(&state.store), account_id, up, unix_now())?;
+    crate::account_commands::emit_sites(&app, &state)
+}
+
+#[tauri::command]
+pub async fn pikpak_quota(account_id: i64, state: State<'_, AppState>) -> Result<Quota, String> {
+    let client = state
+        .pikpak
+        .accounts
+        .client(account_id)
+        .filter(|client| client.signed_in())
+        .ok_or_else(|| "this account is not logged in".to_owned())?;
+    blocking(move || client.quota())
+        .await?
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -456,7 +616,7 @@ pub async fn pikpak_open(
         .map(|code| code.trim().to_owned())
         .filter(|code| !code.is_empty());
     let listing = state.pikpak.add_listing(share, pass_code);
-    let client = Arc::clone(&state.pikpak.client);
+    let client = state.pikpak.accounts.current();
     let opened = {
         let (client, listing) = (Arc::clone(&client), Arc::clone(&listing));
         blocking(move || client.open_share(&listing.share.share_id, listing.pass_code.as_deref()))
@@ -625,18 +785,65 @@ pub fn discard_partial_files(files: &[(JobId, PathBuf)], removed: &[JobId]) {
     }
 }
 
-/// The login on disk: readable by this user only, on Windows encrypted for them.
+/// Share and file ids of the PikPak downloads that are not done.
+fn unfinished_files(store: &Mutex<Store>) -> Option<Vec<(String, String)>> {
+    let jobs = lock_recover(store)
+        .list_jobs(JobFilter::All)
+        .map_err(|error| eprintln!("could not read the downloads: {error}"))
+        .ok()?;
+    let files = jobs.iter().filter(|job| job.state != JobState::Done);
+    Some(
+        files
+            .filter_map(|job| {
+                let item = job.options_json.get("pikpak")?;
+                let id = |name: &str| item.get(name)?.as_str().map(str::to_owned);
+                Some((id("share_id")?, id("file_id")?))
+            })
+            .collect(),
+    )
+}
+
+struct CopyList(Arc<Mutex<Store>>);
+
+impl CopyStore for CopyList {
+    fn load(&self) -> Vec<OwnCopy> {
+        lock_recover(&self.0)
+            .get_setting(COPIES_SETTING)
+            .unwrap_or_else(|error| {
+                eprintln!("could not read the list of copies on PikPak: {error}");
+                None
+            })
+            .unwrap_or_default()
+    }
+
+    fn save(&self, copies: &[OwnCopy]) -> Result<(), String> {
+        lock_recover(&self.0)
+            .set_setting(COPIES_SETTING, &copies)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// For the client that is used without a login.
+struct NoSession;
+
+impl SessionStore for NoSession {
+    fn load(&self) -> Option<Session> {
+        None
+    }
+
+    fn save(&self, _: &Session) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// An account's login on disk: readable by this user only, on Windows encrypted for them.
 struct SessionFile {
     path: PathBuf,
     app: AppHandle,
-}
-
-impl SessionFile {
-    fn report(&self, signed_in: bool) {
-        if let Err(error) = self.app.emit("pikpak-account", AccountView { signed_in }) {
-            eprintln!("could not report the PikPak login: {error}");
-        }
-    }
 }
 
 impl SessionStore for SessionFile {
@@ -646,12 +853,12 @@ impl SessionStore for SessionFile {
 
     fn save(&self, session: &Session) -> Result<(), String> {
         let saved = write_session(&self.path, session);
-        self.report(true);
+        report_accounts(&self.app);
         saved
     }
 
     fn clear(&self) -> Result<(), String> {
-        self.report(false);
+        report_accounts(&self.app);
         match fs::remove_file(&self.path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
             _ => Ok(()),
@@ -766,6 +973,7 @@ fn unix_now() -> i64 {
 mod tests {
     use super::*;
     use vids_core::pikpak::{ShareFolder, TreeBatch};
+    use vids_core::store::NewJob;
 
     fn file(id: &str, folders: &[&str]) -> ShareFile {
         ShareFile {
@@ -919,6 +1127,116 @@ mod tests {
                 "saveFolder": [],
                 "files": [],
             })
+        );
+    }
+
+    #[test]
+    fn the_copies_of_unfinished_downloads_are_needed() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let share = listing(
+            &[],
+            None,
+            vec![batch(vec![file("a", &[]), file("b", &[])], vec![], 1)],
+        );
+        let ids = ["a", "b"].map(str::to_owned);
+        let states = [JobState::Done, JobState::Failed];
+        for ((url, item), state) in plan(&share, &ids).unwrap().into_iter().zip(states) {
+            let new_job = NewJob {
+                url,
+                site: None,
+                title: None,
+                options_json: serde_json::json!({ "pikpak": item }),
+                source_id: None,
+            };
+            let store = lock_recover(&store);
+            let id = store.insert_job(new_job, 0).unwrap();
+            store.update_job_state(id, state, None, 0).unwrap();
+        }
+        assert_eq!(
+            unfinished_files(&store).unwrap(),
+            [("VOabcdefghijklmn".to_owned(), "b".to_owned())]
+        );
+    }
+
+    #[test]
+    fn the_list_of_copies_survives_in_the_store() {
+        let list = CopyList(Arc::new(Mutex::new(Store::open_in_memory().unwrap())));
+        assert_eq!(list.load(), []);
+        let copy = OwnCopy {
+            key: 7,
+            user_id: "u".to_owned(),
+            share_id: "s".to_owned(),
+            file_id: "f".to_owned(),
+            id: Some("copy".to_owned()),
+            task_id: None,
+            asked_at: Some(5),
+            done: true,
+            withheld: Some(9),
+        };
+        list.save(std::slice::from_ref(&copy)).unwrap();
+        assert_eq!(list.load(), [copy]);
+    }
+
+    #[test]
+    fn the_login_of_an_earlier_version_goes_to_the_account_that_logged_in_last() {
+        let store = Store::open_in_memory().unwrap();
+        sites::seed_builtin_sites(&store, 1).unwrap();
+        let site = || {
+            let sites = sites::list_sites(&store).unwrap();
+            sites.into_iter().find(|site| site.name == SITE_NAME)
+        };
+        let first = site().unwrap().accounts[0].id;
+        let second = sites::add_account(&store, site().unwrap().id, "b", 1).unwrap();
+        let third = sites::add_account(&store, site().unwrap().id, "c", 1).unwrap();
+        for (id, at) in [(first, 5), (second.id, 9)] {
+            sites::set_account_cookie_status(&store, id, Some(1), Some(at), 9).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        give_old_login_to_an_account(&store, dir.path()).unwrap();
+        assert_eq!(site().unwrap().accounts[0].id, first, "there is no login");
+
+        fs::write(dir.path().join(LOGIN_FILE), b"login").unwrap();
+        for _ in 0..2 {
+            give_old_login_to_an_account(&store, dir.path()).unwrap();
+            let site = site().unwrap();
+            let order: Vec<i64> = site.accounts.iter().map(|account| account.id).collect();
+            assert_eq!(order, [second.id, first, third.id]);
+            assert_eq!(site.selected_account_id, Some(second.id));
+            let files = fs::read_dir(dir.path()).unwrap();
+            let names: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+            assert_eq!(names, [login_file(dir.path(), second.id)]);
+        }
+    }
+
+    #[test]
+    fn the_accounts_serialize_as_the_ui_expects() {
+        let view = AccountsView {
+            signed_in: true,
+            accounts: vec![AccountView {
+                id: 3,
+                signed_in: true,
+                current: false,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(view).unwrap(),
+            serde_json::json!({
+                "signedIn": true,
+                "accounts": [{ "id": 3, "signedIn": true, "current": false }],
+            })
+        );
+        let quota = serde_json::to_value(Quota::default()).unwrap();
+        let mut keys: Vec<_> = quota.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "daily",
+                "downloadLeft",
+                "downloadLimit",
+                "driveLimit",
+                "driveUsed"
+            ]
         );
     }
 

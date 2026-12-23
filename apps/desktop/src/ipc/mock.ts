@@ -34,6 +34,8 @@ import type {
   JobState,
   LibraryRow,
   LoginMethod,
+  PikPakAccount,
+  PikPakQuota,
   Preset,
   SavedFlow,
   SavedPage,
@@ -173,11 +175,19 @@ function seedJob(
 
 /**
  * #pikpakRetry=1: a PikPak download waiting to try again, first in the queue, with its record,
- * and after it one whose wait is over and that waits for its turn.
+ * and after it one whose wait is over and that waits for its turn, one waiting after an error
+ * PikPak has no name for here, and one waiting for PikPak's daily limit to reset.
  */
 const RETRY_JOB_ID = 17;
 const RETRY_WAIT_S = 30;
 const RETRY_TOTAL = 3 * 1024 * 1024 * 1024;
+
+/** Two minutes after the next 16:00 UTC, when PikPak's daily limit resets (unix seconds). */
+function nextDailyReset(): number {
+  const now = new Date();
+  const reset = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 16, 2);
+  return Math.floor((reset > now.getTime() ? reset : reset + 86_400_000) / 1000);
+}
 
 function mockTransferLog(): TransferLogEntry[] {
   const now = Math.floor(Date.now() / 1000);
@@ -200,6 +210,7 @@ function mockTransferLog(): TransferLogEntry[] {
   });
   const speed = (mb: number) => Math.round(mb * 1024 * 1024);
   return [
+    line(312, "account", 0, { message: "アカウント 2" }),
     line(312, "started", 0),
     line(214, "error", 0.21, { httpStatus: 403, message: "the download link has expired", bytesPerS: speed(6.6) }),
     line(213, "linkRefreshed", 0.21, { linkRefreshes: 1 }),
@@ -264,7 +275,59 @@ if (readDebugHash().pikpakRetry) {
     outputPath: null,
     skipped: null,
   });
-  nextJobId = RETRY_JOB_ID + 2;
+  seedJob({
+    id: RETRY_JOB_ID + 2,
+    url: "https://mypikpak.com/s/open/walk-9",
+    state: "Downloading",
+    attempt: 1,
+    progress: 0,
+    speedBytesPerS: null,
+    etaS: null,
+    error: null,
+    retry: {
+      count: 2,
+      resumeAt: Math.floor(Date.now() / 1000) + RETRY_WAIT_S,
+      reason: "PikPak refused the request (0 restore_failed): File deleted",
+      category: "Unknown",
+      httpStatus: null,
+      queued: false,
+    },
+    details: details({
+      title: "散歩 2026-05-25.mp4",
+      site: "PikPak",
+      durationS: 742,
+      thumbnailUrl: "/mock-assets/page-2.jpg",
+    }),
+    outputPath: null,
+    skipped: null,
+  });
+  seedJob({
+    id: RETRY_JOB_ID + 3,
+    url: "https://mypikpak.com/s/open/walk-10",
+    state: "Downloading",
+    attempt: 1,
+    progress: 0.27,
+    speedBytesPerS: null,
+    etaS: null,
+    error: null,
+    retry: {
+      count: 1,
+      resumeAt: nextDailyReset(),
+      reason: "PikPak's daily limit for this account is reached",
+      category: "DailyLimit",
+      httpStatus: null,
+      queued: false,
+    },
+    details: details({
+      title: "散歩 2026-05-26.mp4",
+      site: "PikPak",
+      durationS: 918,
+      thumbnailUrl: "/mock-assets/page-3.jpg",
+    }),
+    outputPath: null,
+    skipped: null,
+  });
+  nextJobId = RETRY_JOB_ID + 4;
   setTimeout(
     () => {
       if (jobs.get(RETRY_JOB_ID)?.retry) {
@@ -2250,21 +2313,93 @@ function eraseLibraryRow(row: LibraryRow, tied: JobRow[]): void {
 // without fighting TS over a generic indexed-access type per branch. The thin
 // `call` wrapper below is the only place that asserts the real contract types,
 // once, at the boundary.
-let pikpakSignedIn = readDebugHash().pikpakAccountIn ?? false;
+// The accounts of the PikPak site, in the order of use (the site's own order here), each
+// signed in or not.
 
-function setPikPakSignedIn(signedIn: boolean): void {
-  pikpakSignedIn = signedIn;
-  emit("pikpak-account", { signedIn });
+const PIKPAK_QUOTA_MS = 900;
+const GB = 1024 ** 3;
+
+function pikpakSite(): Site {
+  const site = sites.find((s) => s.domains.includes("mypikpak.com"));
+  if (!site) throw new Error("the PikPak site is missing");
+  return site;
+}
+
+const pikpakSignedIn = new Set<number>();
+{
+  const hash = readDebugHash();
+  const site = pikpakSite();
+  if (hash.pikpakAccounts) {
+    while (site.accounts.length < hash.pikpakAccounts) {
+      site.accounts.push(newAccount(`アカウント ${site.accounts.length + 1}`));
+    }
+    for (const account of site.accounts.slice(0, 2)) pikpakSignedIn.add(account.id);
+  } else if (hash.pikpakAccountIn) {
+    pikpakSignedIn.add(site.accounts[0].id);
+  }
+}
+
+// A free account with the daily limit, a Premium one with only the monthly limit, and a
+// used-up one for any further login.
+const PIKPAK_QUOTAS: PikPakQuota[] = [
+  { downloadLeft: 18.2 * GB, downloadLimit: 20 * GB, daily: true, driveUsed: 1.1 * GB, driveLimit: 6 * GB },
+  { downloadLeft: 512 * GB, downloadLimit: 700 * GB, daily: false, driveUsed: 88.4 * GB, driveLimit: 2048 * GB },
+  { downloadLeft: 0, downloadLimit: 20 * GB, daily: true, driveUsed: 0, driveLimit: 6 * GB },
+];
+/** Which sample an account got at its first question, so a move does not change it. */
+const pikpakQuotaByAccount = new Map<number, PikPakQuota>();
+
+function pikpakQuota(accountId: number): PikPakQuota {
+  let quota = pikpakQuotaByAccount.get(accountId);
+  if (!quota) {
+    const index = pikpakSite().accounts.findIndex((a) => a.id === accountId);
+    quota = PIKPAK_QUOTAS[Math.min(Math.max(index, 0), PIKPAK_QUOTAS.length - 1)];
+    pikpakQuotaByAccount.set(accountId, quota);
+  }
+  return { ...quota };
+}
+
+function pikpakAccount(): PikPakAccount {
+  const { accounts } = pikpakSite();
+  const current = accounts.find((a) => pikpakSignedIn.has(a.id));
+  return {
+    signedIn: current !== undefined,
+    accounts: accounts.map((a) => ({ id: a.id, signedIn: pikpakSignedIn.has(a.id), current: a === current })),
+  };
+}
+
+function emitPikPakAccount(): void {
+  emit("pikpak-account", pikpakAccount());
 }
 
 async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
   switch (cmd) {
     case "pikpak_account":
-      return { signedIn: pikpakSignedIn };
+      return pikpakAccount();
 
     case "pikpak_sign_out":
-      setPikPakSignedIn(false);
+      pikpakSignedIn.delete((args as Commands["pikpak_sign_out"]["args"]).accountId);
+      emitPikPakAccount();
       return null;
+
+    case "pikpak_account_move": {
+      const { accountId, up } = args as Commands["pikpak_account_move"]["args"];
+      const { accounts } = pikpakSite();
+      const from = accounts.findIndex((a) => a.id === accountId);
+      const to = from + (up ? -1 : 1);
+      if (from < 0 || to < 0 || to >= accounts.length) throw new Error("the account cannot be moved there");
+      [accounts[from], accounts[to]] = [accounts[to], accounts[from]];
+      emitSites();
+      emitPikPakAccount();
+      return null;
+    }
+
+    case "pikpak_quota": {
+      const { accountId } = args as Commands["pikpak_quota"]["args"];
+      await new Promise((resolve) => setTimeout(resolve, PIKPAK_QUOTA_MS));
+      if (!pikpakSignedIn.has(accountId)) throw new Error("not logged in to PikPak");
+      return pikpakQuota(accountId);
+    }
 
     case "pikpak_open": {
       const { url, passCode } = args as Commands["pikpak_open"]["args"];
@@ -2734,6 +2869,7 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
       const account = newAccount(label.trim());
       siteById(siteId).accounts.push(account);
       emitSites();
+      if (siteId === pikpakSite().id) emitPikPakAccount();
       return { ...account };
     }
 
@@ -2744,6 +2880,10 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
       site.accounts.splice(site.accounts.indexOf(account), 1);
       if (site.selectedAccountId === accountId) site.selectedAccountId = site.accounts[0].id;
       emitSites();
+      if (site === pikpakSite()) {
+        pikpakSignedIn.delete(accountId);
+        emitPikPakAccount();
+      }
       return null;
     }
 
@@ -2861,10 +3001,13 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
       const { account } = accountById(browserState.accountId);
       account.cookieCount = 14 + Math.floor(Math.random() * 12);
       account.updatedAt = nowSeconds();
-      const pikpak = accountById(browserState.accountId).site.domains.includes("mypikpak.com");
+      const pikpak = accountById(browserState.accountId).site === pikpakSite();
       startPage();
       emitSites();
-      if (pikpak) setPikPakSignedIn(true);
+      if (pikpak) {
+        pikpakSignedIn.add(account.id);
+        emitPikPakAccount();
+      }
       return { ...account };
     }
 

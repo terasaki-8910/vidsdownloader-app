@@ -4,7 +4,9 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+use super::super::Accounts;
 use super::super::FileKind;
+use super::super::copies_tests::FakeDrive;
 use super::*;
 use crate::args::{Cookies, Embed, Preset};
 use crate::comments::AssSettings;
@@ -14,26 +16,38 @@ use crate::transfer::test_server::{Answer, Request, Server, content};
 
 const MIB: usize = 1024 * 1024;
 
+/// Longer than an answer about the allowance is used.
+const SHORT_DAY: fn(i64, u32) -> Duration = |_, _| Duration::from_millis(100);
+const REAL_DAY: fn(i64, u32) -> Duration = |_, _| Duration::from_secs(3600);
+
 type Links = Box<dyn FnMut(&PikPakItem) -> Result<DownloadLink, PikPakError> + Send>;
 
 /// Hands out links from a closure and counts them.
 struct FakeLinks {
     next: Mutex<Links>,
     asked: AtomicUsize,
-    /// Copies let go of, and whether for good.
-    discarded: Mutex<Vec<(String, bool)>>,
+    /// Copies let go of, and what was to happen to them.
+    let_go: Mutex<Vec<(String, OwnCopies)>>,
 }
 
 impl LinkSource for FakeLinks {
-    fn link(&self, item: &PikPakItem, _: &CancelToken) -> Result<DownloadLink, PikPakError> {
+    fn link(&self, item: &PikPakItem, _: &CancelToken) -> Result<Grant, PikPakError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        (self.next.lock().unwrap())(item)
+        (self.next.lock().unwrap())(item).map(Grant::from)
     }
 
-    fn discard_own_copy(&self, item: &PikPakItem, forever: bool) -> Result<(), PikPakError> {
-        let id = item.own_file_id.clone().unwrap();
-        self.discarded.lock().unwrap().push((id, forever));
+    fn let_go(&self, item: &PikPakItem, how: OwnCopies) -> Result<(), PikPakError> {
+        let id = item.own_file_id.clone().unwrap_or_default();
+        self.let_go.lock().unwrap().push((id, how));
         Ok(())
+    }
+
+    fn make_room(&self, _: OwnCopies) -> bool {
+        false
+    }
+
+    fn offers(&self) -> Option<watch::Receiver<()>> {
+        None
     }
 }
 
@@ -88,17 +102,30 @@ impl World {
         let links = Arc::new(FakeLinks {
             next: Mutex::new(Box::new(links)),
             asked: AtomicUsize::new(0),
-            discarded: Mutex::default(),
+            let_go: Mutex::default(),
         });
+        let source = Arc::clone(&links) as Arc<dyn LinkSource>;
+        Self::with_source(dir, store, source, links, SHORT_DAY)
+    }
+
+    /// Jobs whose links come from `source`; `links` is what the tests look at.
+    fn with_source(
+        dir: tempfile::TempDir,
+        store: Arc<Mutex<Store>>,
+        source: Arc<dyn LinkSource>,
+        links: Arc<FakeLinks>,
+        limit_wait: fn(i64, u32) -> Duration,
+    ) -> Self {
         let limits = Arc::new(Limits::new(2, 2, OwnCopies::Keep));
         let mut downloader = Downloader::new(
-            Arc::clone(&links) as Arc<dyn LinkSource>,
+            source,
             Arc::clone(&store),
             Http::with_read_timeout("test", Vec::new(), Duration::from_secs(2)),
             Arc::clone(&limits),
             TargetOs::Windows,
         );
         downloader.waits = [10, 20, 30, 40, 50].map(Duration::from_millis);
+        downloader.limit_wait = limit_wait;
         let queue = Queue::with_store(Runner(downloader), 1, Arc::clone(&store));
         Self {
             dir,
@@ -382,10 +409,6 @@ async fn errors_only_the_user_can_mend_end_the_job_at_once() {
             ErrorCategory::LoginRequired,
         ),
         (PikPakError::DriveFull, ErrorCategory::DriveFull),
-        (
-            PikPakError::DailyLimit("daily limit".to_owned()),
-            ErrorCategory::RateLimited,
-        ),
         (PikPakError::FileGone, ErrorCategory::Unavailable),
     ] {
         let said = error.clone();
@@ -398,6 +421,17 @@ async fn errors_only_the_user_can_mend_end_the_job_at_once() {
         assert_eq!(files_below(world.dir.path()), Vec::<PathBuf>::new());
         assert_eq!(world.stored_target(id), None);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_never_gets_a_link_is_given_back_when_the_job_ends() {
+    let world = World::new(|_| Err(PikPakError::CopyWithoutLink("STATUS_SENSITIVE".to_owned())));
+    world.limits.set(2, 2, OwnCopies::Delete);
+    let id = world.enqueue(item("one", &content(1000)));
+    let job = world.ended(id).await;
+    assert!(failure_of(&job).message.contains("STATUS_SENSITIVE"));
+    assert_eq!(world.asked(), 8);
+    assert_eq!(world.links.let_go.lock().unwrap().len(), 1);
 }
 
 /// Removing a row deletes the partial file its job names, so a row must not go on naming a
@@ -594,7 +628,9 @@ async fn a_waiting_file_says_why_and_when_it_waits_for_its_turn() {
             job.retry.as_ref().is_some_and(|retry| retry.queued)
         })
         .await;
-    assert_eq!(world.job(good).state, JobState::Downloading);
+    world
+        .until(good, |job| job.state == JobState::Downloading)
+        .await;
     assert_eq!(world.ended(good).await.state, JobState::Done);
     // The place is free: its tries go on.
     world
@@ -703,8 +739,8 @@ async fn a_copy_on_the_drive_is_used_again_and_removed_when_asked() {
     let id = world.enqueue(item("one", &data));
     assert_eq!(world.ended(id).await.state, JobState::Done);
     assert_eq!(*seen.lock().unwrap(), [None, Some("VOcopy".to_owned())]);
-    let discarded = world.links.discarded.lock().unwrap().clone();
-    assert_eq!(discarded, [("VOcopy".to_owned(), false)]);
+    let let_go = world.links.let_go.lock().unwrap().clone();
+    assert_eq!(let_go, [("VOcopy".to_owned(), OwnCopies::Trash)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -819,13 +855,13 @@ async fn without_a_login_the_first_half_is_kept_until_there_is_one() {
 /// before it is saved and its copy deleted.
 fn drive_for_one(
     url: String,
-    discarded: Arc<Mutex<Option<Arc<FakeLinks>>>>,
+    source: Arc<Mutex<Option<Arc<FakeLinks>>>>,
 ) -> impl FnMut(&PikPakItem) -> Result<DownloadLink, PikPakError> + Send {
     let mut copies: Vec<String> = Vec::new();
     move |item| {
-        if let Some(links) = &*discarded.lock().unwrap() {
-            let gone = links.discarded.lock().unwrap();
-            copies.retain(|copy| !gone.contains(&(copy.clone(), true)));
+        if let Some(links) = &*source.lock().unwrap() {
+            let gone = links.let_go.lock().unwrap();
+            copies.retain(|copy| !gone.contains(&(copy.clone(), OwnCopies::Delete)));
         }
         let own = format!("VO{}", item.file_id);
         if !copies.contains(&own) {
@@ -854,7 +890,7 @@ async fn a_full_drive_is_waited_for_when_finished_copies_are_deleted() {
         let job = world.ended(id).await;
         assert_eq!(job.state, JobState::Done, "{:?}", job.error);
     }
-    assert_eq!(world.links.discarded.lock().unwrap().len(), 3);
+    assert_eq!(world.links.let_go.lock().unwrap().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -875,4 +911,285 @@ async fn a_full_drive_ends_the_job_when_copies_stay() {
     let job = world.ended(id).await;
     assert_eq!(failure_of(&job).category, ErrorCategory::DriveFull);
     assert_eq!(world.asked(), MAX_STUCK as usize);
+}
+
+/// Jobs that download from copies in a stand-in drive.
+fn world_of(accounts: Arc<Accounts>, limit_wait: fn(i64, u32) -> Duration) -> World {
+    let links = Arc::new(FakeLinks {
+        next: Mutex::new(Box::new(|_| unreachable!())),
+        asked: AtomicUsize::new(0),
+        let_go: Mutex::default(),
+    });
+    let world = World::with_source(
+        tempfile::tempdir().unwrap(),
+        Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+        accounts,
+        links,
+        limit_wait,
+    );
+    world.limits.set(2, 1, OwnCopies::Delete);
+    world
+}
+
+/// 2026-12-23: with a free account the copies filled the drive although each was to be deleted,
+/// every file then said the drive was full, and once the user had emptied it, each try ended in
+/// an unknown error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spent_daily_limit_neither_fills_the_drive_nor_loops_and_the_rest_goes_on_next_day() {
+    let data = content(2 * MIB);
+    let served = Arc::clone(&data);
+    let server = Server::start(move |request: &Request| Answer::range(&served, request.range));
+    let size = data.len() as u64;
+    // Room for three files, and an allowance for four and a half.
+    let drive = FakeDrive::new(3 * size, 4 * size + size / 2, size, &server.url);
+    drive.state.lock().unwrap().idle_deletes = 1;
+    let world = world_of(Arc::new(drive.client()), SHORT_DAY);
+    let ids: Vec<JobId> = (0..9)
+        .map(|n| world.enqueue(item(&format!("file{n}"), &data)))
+        .collect();
+    let mut done = 0;
+    for id in &ids {
+        // The others ask again and again without anything coming of it.
+        let job = world
+            .until(*id, |job| {
+                job.state == JobState::Done || job.retry.as_ref().is_some_and(|wait| wait.count > 2)
+            })
+            .await;
+        match job.retry {
+            None => done += 1,
+            Some(wait) => assert_eq!(wait.category, ErrorCategory::DailyLimit),
+        }
+    }
+    assert_eq!(done, 4);
+    // What waits for tomorrow takes up no room on the disk.
+    assert!(files_below(world.dir.path()).len() <= 4 + 2 * 2);
+    {
+        let drive = drive.state.lock().unwrap();
+        assert!(drive.left_over() <= 2, "{} copies left", drive.left_over());
+        assert!(drive.copies <= 6, "{} copies made", drive.copies);
+    }
+
+    // The next day, and the user removed what was left in the drive.
+    {
+        let mut drive = drive.state.lock().unwrap();
+        drive.allowance = 100 * size;
+        drive.empty();
+    }
+    for id in &ids {
+        let job = world.ended(*id).await;
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        assert!(std::fs::read(job.outcome.unwrap().output_path.unwrap()).unwrap() == *data);
+    }
+    assert_eq!(drive.state.lock().unwrap().left_over(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_full_of_copies_that_were_not_deleted_is_cleared_and_goes_on() {
+    let data = content(MIB);
+    let served = Arc::clone(&data);
+    let server = Server::start(move |request: &Request| Answer::range(&served, request.range));
+    let size = data.len() as u64;
+    let drive = FakeDrive::new(2 * size, 100 * size, size, &server.url);
+    // Every request to delete the first two copies comes to nothing.
+    drive.state.lock().unwrap().refused_deletes = 6;
+    let world = world_of(Arc::new(drive.client()), SHORT_DAY);
+    world.limits.set(1, 1, OwnCopies::Delete);
+    let ids: Vec<JobId> = (0..5)
+        .map(|n| world.enqueue(item(&format!("file{n}"), &data)))
+        .collect();
+    for id in ids {
+        let job = world.ended(id).await;
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    }
+    let drive = drive.state.lock().unwrap();
+    assert_eq!((drive.copies, drive.left_over()), (5, 0));
+}
+
+/// Two accounts with a drive each, in this order, and what they serve from.
+struct TwoAccounts {
+    drives: [FakeDrive; 2],
+    accounts: Arc<Accounts>,
+    /// Bytes sent for each account.
+    sent: Arc<[AtomicUsize; 2]>,
+    _server: Server,
+}
+
+/// The first account's links serve nothing from the byte `cut` on.
+fn two_accounts(data: &Arc<Vec<u8>>, cut: u64, pace: Duration) -> TwoAccounts {
+    let sent: Arc<[AtomicUsize; 2]> = Arc::default();
+    let server = Server::start({
+        let (data, sent) = (Arc::clone(data), Arc::clone(&sent));
+        move |request: &Request| {
+            let second = request.path.starts_with("/second/");
+            let (first, mut last) = request.range.unwrap();
+            if !second {
+                if first >= cut {
+                    return Answer::status(403);
+                }
+                last = last.min(cut - 1);
+            }
+            let answer = Answer::range(&data, Some((first, last)));
+            sent[usize::from(second)].fetch_add(answer.body.len(), Ordering::SeqCst);
+            answer.paced(pace)
+        }
+    });
+    let size = data.len() as u64;
+    let drives = ["first", "second"].map(|name| {
+        FakeDrive::new(
+            9 * size,
+            100 * size,
+            size,
+            &format!("{}/{name}", server.url),
+        )
+    });
+    let accounts = Arc::new(FakeDrive::accounts([&drives[0], &drives[1]]));
+    TwoAccounts {
+        drives,
+        accounts,
+        sent,
+        _server: server,
+    }
+}
+
+impl TwoAccounts {
+    fn first_reaches_its_limit(&self) {
+        self.drives[0].state.lock().unwrap().spend();
+    }
+
+    fn names(world: &World, id: JobId) -> Vec<String> {
+        let lines = world.log(id).into_iter();
+        lines
+            .filter(|entry| entry.kind == TransferEvent::Account)
+            .map(|entry| entry.message)
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_limit_the_next_account_goes_on_with_the_same_file() {
+    let data = content(24 * MIB);
+    let two = two_accounts(&data, 14 * MIB as u64, Duration::from_millis(5));
+    let world = world_of(Arc::clone(&two.accounts), REAL_DAY);
+    // One connection: a second one, cut off in the middle, would count bytes never taken.
+    world.limits.set(1, 1, OwnCopies::Delete);
+    let id = world.enqueue(item("one", &data));
+    world
+        .until(id, |job| job.progress.is_some_and(|done| done > 0.3))
+        .await;
+    two.first_reaches_its_limit();
+    let job = world.ended(id).await;
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(std::fs::read(job.outcome.unwrap().output_path.unwrap()).unwrap() == *data);
+    let sent = [0, 1].map(|n| two.sent[n].load(Ordering::SeqCst));
+    assert!(
+        sent[1] > 0 && sent[0] + sent[1] < data.len() + 2 * MIB,
+        "{sent:?}"
+    );
+    assert_eq!(TwoAccounts::names(&world, id), ["first", "second"]);
+    let kinds = world.kinds(id);
+    assert!(!kinds.contains(&TransferEvent::Restarted), "{kinds:?}");
+    // Both drives are as they were.
+    assert_eq!(two.drives.each_ref().map(FakeDrive::copies), [1, 1]);
+    assert_eq!(two.drives.each_ref().map(FakeDrive::left_over), [0, 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_a_queue_never_download_from_two_accounts_at_once() {
+    let data = content(4 * MIB);
+    let two = two_accounts(&data, u64::MAX, Duration::from_millis(2));
+    let size = data.len() as u64;
+    // Too little for the third file, while the second still downloads.
+    two.drives[0].state.lock().unwrap().allowance = 2 * size + size / 2;
+    let world = world_of(Arc::clone(&two.accounts), REAL_DAY);
+    let ids: Vec<JobId> = (0..5)
+        .map(|n| world.enqueue(item(&format!("file{n}"), &data)))
+        .collect();
+    for id in &ids {
+        let job = world.ended(*id).await;
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    }
+    let mut used = Vec::new();
+    for id in &ids {
+        used.extend(TwoAccounts::names(&world, *id));
+    }
+    used.sort();
+    assert_eq!(used, ["first", "first", "second", "second", "second"]);
+    assert_eq!(two.drives.each_ref().map(FakeDrive::copies), [2, 3]);
+    assert_eq!(two.drives.each_ref().map(FakeDrive::left_over), [0, 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_waiting_for_the_limit_goes_on_at_once_with_an_account_added_meanwhile() {
+    let data = content(2 * MIB);
+    let two = two_accounts(&data, u64::MAX, Duration::ZERO);
+    two.first_reaches_its_limit();
+    two.accounts.sign_out(2);
+    let world = world_of(Arc::clone(&two.accounts), REAL_DAY);
+    let id = world.enqueue(item("one", &data));
+    let waiting = world.until(id, |job| job.retry.is_some()).await;
+    let wait = waiting.retry.unwrap();
+    assert_eq!(wait.category, ErrorCategory::DailyLimit);
+    assert!(wait.resume_at > unix_now() + 3000 && !wait.queued);
+
+    two.accounts.sign_in(2, "token").unwrap();
+    let job = world.ended(id).await;
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_waiting_for_the_limit_can_be_canceled_and_does_not_hold_up_others() {
+    let data = content(MIB);
+    let served = Arc::clone(&data);
+    let server = Server::start(move |request: &Request| Answer::range(&served, request.range));
+    let url = server.url.clone();
+    let world = World::with_source(
+        tempfile::tempdir().unwrap(),
+        Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+        Arc::new(FakeLinks {
+            next: Mutex::new(Box::new(move |item| {
+                if item.file_id.starts_with("big") {
+                    return Err(PikPakError::DailyLimit("too little is left".to_owned()));
+                }
+                plain(url.clone())
+            })),
+            asked: AtomicUsize::new(0),
+            let_go: Mutex::default(),
+        }),
+        Arc::new(FakeLinks {
+            next: Mutex::new(Box::new(|_| unreachable!())),
+            asked: AtomicUsize::new(0),
+            let_go: Mutex::default(),
+        }),
+        REAL_DAY,
+    );
+    let big: Vec<JobId> = (0..6)
+        .map(|n| world.enqueue(item(&format!("big{n}"), &data)))
+        .collect();
+    let small = world.enqueue(item("small", &data));
+    assert_eq!(world.ended(small).await.state, JobState::Done);
+    for id in big {
+        world.until(id, |job| job.retry.is_some()).await;
+        world.queue.cancel(id).unwrap();
+        assert_eq!(world.ended(id).await.state, JobState::Canceled);
+    }
+}
+
+#[test]
+fn the_wait_for_the_limit_ends_when_pikpaks_day_starts() {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    // 2026-12-24, 16:00 UTC: midnight in Singapore, one in the morning in Japan.
+    let midnight = 1_798_128_000;
+    assert_eq!((midnight - DAY_STARTS_S) % DAY_S, 0);
+    let evening = midnight - 5 * HOUR;
+    assert_eq!(limit_wait(evening, 0), 5 * HOUR + 2 * MINUTE);
+    assert_eq!(limit_wait(midnight - 1, 0), 2 * MINUTE + 1);
+    // Still at the limit: soon again, less and less often, then the next day.
+    let woken = midnight + 2 * MINUTE;
+    let waits: Vec<i64> = (0..8).map(|n| limit_wait(woken, n) / MINUTE).collect();
+    assert_eq!(waits, [10, 10, 20, 40, 60, 60, 10, 10]);
+    assert_eq!(limit_wait(midnight + 4 * HOUR, 6), 20 * HOUR + 2 * MINUTE);
+    // Never past the start of a day.
+    assert_eq!(limit_wait(midnight - 5 * MINUTE, 4), 7 * MINUTE);
+    assert_eq!(limit_day(midnight), limit_day(midnight - 1) + 1);
 }

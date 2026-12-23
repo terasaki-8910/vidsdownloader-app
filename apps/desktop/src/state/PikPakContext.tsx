@@ -45,7 +45,8 @@ interface PikPakContextValue {
   releaseShare: (share: PikPakShare | null) => void;
   /** Queues the chosen files of the open listing; resolves to the job ids. */
   enqueue: (fileIds: string[]) => Promise<number[]>;
-  signOut: () => Promise<void>;
+  /** Forgets one account's PikPak login. */
+  signOut: (accountId: number) => Promise<void>;
 }
 
 const PikPakContext = createContext<PikPakContextValue | null>(null);
@@ -233,8 +234,8 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const signOut = useCallback(async () => {
-    await ipc.call("pikpak_sign_out", {});
+  const signOut = useCallback(async (accountId: number) => {
+    await ipc.call("pikpak_sign_out", { accountId });
   }, []);
 
   const value = useMemo<PikPakContextValue>(

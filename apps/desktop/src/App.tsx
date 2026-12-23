@@ -308,7 +308,7 @@ function AppShell() {
               section={settingsSection}
               onChangeSection={setSettingsSection}
               onLogin={(siteId, accountId) => void handleStartLogin(siteId, accountId)}
-              onPikPakLogin={() => void loginToPikPak()}
+              onPikPakLogin={(accountId) => void loginToPikPak(undefined, accountId)}
             />
           )}
 

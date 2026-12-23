@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import type { JobRow, RetryWait } from "../ipc/contract";
 import { useT } from "../i18n/I18nContext";
 import type { Translations } from "../i18n/types";
-import { formatClockDuration, formatSpeed } from "../lib/format";
+import { formatClockDuration, formatMonthDay, formatShortTime, formatSpeed, isSameDay } from "../lib/format";
 import { hasSavedFile, savedNote, skipReasonText } from "../lib/jobNote";
 import styles from "./JobStateLine.module.css";
 
@@ -101,10 +101,16 @@ export function JobStateLine({ job, showPath = true }: { job: JobRow; showPath?:
           </div>
         );
       }
+      const unnamed = job.error?.category === "Unknown" ? job.error.message : undefined;
+      const pikpakReason = unnamed === undefined ? null : pikpakError(unnamed, t);
       return (
         <div className={`${styles.state} ${styles.err}`}>
           <AlertTriangle size={14} aria-hidden />
-          <span>{job.error?.message === COMMENTS_ONLY_UNSUPPORTED ? t.queue.commentsOnlyUnsupported : job.error ? t.errors[job.error.category] : t.errors.Unknown}</span>
+          {pikpakReason ? (
+            <span title={unnamed}>{pikpakReason}</span>
+          ) : (
+            <span title={unnamed}>{job.error?.message === COMMENTS_ONLY_UNSUPPORTED ? t.queue.commentsOnlyUnsupported : job.error ? t.errors[job.error.category] : t.errors.Unknown}</span>
+          )}
         </div>
       );
 
@@ -148,29 +154,64 @@ function columns(text: string): number {
   return Array.from(text).reduce((sum, char) => sum + (char.charCodeAt(0) > 0x2e7f ? 2 : 1), 0);
 }
 
-function retryReason({ category, httpStatus }: RetryWait, t: Translations): string {
+/** What the core's message says about an error of PikPak's that has no category. */
+function pikpakError(message: string, t: Translations): string | null {
+  if (message.startsWith("PikPak gives no download link")) return t.pikpak.noLink;
+  const match = /^PikPak refused the request \((-?\d+) ([^)]*)\): /.exec(message);
+  if (!match) return null;
+  const [, code, error] = match;
+  return t.pikpak.refused(error ? `${error} ${code}` : code);
+}
+
+function retryReason({ category, httpStatus, reason }: RetryWait, t: Translations): string {
+  if (category === "DailyLimit") return t.pikpak.limitReset;
   if (httpStatus !== null) return `HTTP ${httpStatus}`;
   if (category === "Network") return t.pikpak.retryNetwork;
   // Shown while it waits for other copies to be deleted; the error's own text tells what to do.
   if (category === "DriveFull") return t.pikpak.retryDriveFull;
+  if (category === "RateLimited") return t.pikpak.retryBusy;
+  const pikpakReason = category === "Unknown" ? pikpakError(reason, t) : null;
+  if (pikpakReason) return pikpakReason;
   return columns(t.errors[category]) <= REASON_COLUMNS ? t.errors[category] : t.pikpak.retryError;
+}
+
+/** When a wait for PikPak's limit ends: the time, and the day when it is not today. */
+function limitWaitText(resumeAt: number, now: Date, t: Translations): string {
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const day = isSameDay(resumeAt, now)
+    ? null
+    : isSameDay(resumeAt, tomorrow)
+      ? "tomorrow"
+      : formatMonthDay(resumeAt);
+  return t.pikpak.limitWait(formatShortTime(resumeAt), day);
 }
 
 /**
  * Waiting to try again by itself: the bar stands where it stopped. The seconds count down,
- * and once they are over it may still wait for its turn.
+ * and once they are over it may still wait for its turn. A wait for PikPak's limit is hours
+ * long, so it names the time instead and only looks again when the day changes.
  */
 function RetryLine({ progress, retry }: { progress: number | null; retry: RetryWait }) {
   const t = useT();
   const { count, resumeAt, queued } = retry;
+  const forLimit = retry.category === "DailyLimit";
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (queued) return undefined;
+    if (queued || forLimit) return undefined;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [resumeAt, queued]);
+  }, [resumeAt, queued, forLimit]);
+
+  // "Tomorrow" turns into today at midnight.
+  const [today, setToday] = useState(() => new Date());
+  useEffect(() => {
+    if (queued || !forLimit) return undefined;
+    const next = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+    const timer = setTimeout(() => setToday(new Date()), Math.max(1000, next.getTime() - Date.now()));
+    return () => clearTimeout(timer);
+  }, [queued, forLimit, today]);
 
   const percent = progress == null ? 0 : Math.round(progress * 100);
   return (
@@ -186,12 +227,16 @@ function RetryLine({ progress, retry }: { progress: number | null; retry: RetryW
         <span style={{ width: `${percent}%` }} />
       </div>
       <div className={styles.pstat}>
-        <span>
-          {queued
-            ? t.pikpak.retryTurn(count)
-            : `${t.pikpak.retryWait(count, Math.max(0, Math.ceil(resumeAt - now / 1000)))} · `}
-          <span title={retry.reason}>{retryReason(retry, t)}</span>
-        </span>
+        {forLimit && !queued ? (
+          <span title={retry.reason}>{limitWaitText(resumeAt, new Date(), t)}</span>
+        ) : (
+          <span>
+            {queued
+              ? t.pikpak.retryTurn(count)
+              : `${t.pikpak.retryWait(count, Math.max(0, Math.ceil(resumeAt - now / 1000)))} · `}
+            <span title={retry.reason}>{retryReason(retry, t)}</span>
+          </span>
+        )}
       </div>
     </div>
   );

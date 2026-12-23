@@ -703,6 +703,14 @@ export interface Translations {
     loginNotice: string;
     loginButton: string;
     loginMissing: string;
+    loginKnown: string;
+    /**
+     * A download waiting for PikPak's limit to reset. `day` is null today, "tomorrow", or the
+     * date ("MM/DD") for a later day.
+     */
+    limitWait: (time: string, day: string | null) => string;
+    /** The reason after "waiting for its turn" once the limit is back. */
+    limitReset: string;
     /** A download waiting to try again by itself; 0 seconds reads "any moment now". */
     retryWait: (count: number, seconds: number) => string;
     /** The wait is over; it goes on when a running file leaves its place. Ends in the separator. */
@@ -711,6 +719,10 @@ export interface Translations {
     retryNetwork: string;
     retryDriveFull: string;
     retryError: string;
+    retryBusy: string;
+    /** An error PikPak has no name for here, with what it sent. */
+    refused: (reason: string) => string;
+    noLink: string;
     record: {
       title: string;
       time: string;
@@ -732,6 +744,19 @@ export interface Translations {
       account: string;
       signedIn: string;
       signedOut: string;
+      /** The mark on the account downloads use now. */
+      inUse: string;
+      leftToday: (amount: string) => string;
+      leftThisMonth: (amount: string) => string;
+      drive: (amount: string) => string;
+      /** "left of limit", e.g. "18.2 GB / 20 GB". */
+      leftOf: (left: string, limit: string) => string;
+      moveUp: (label: string) => string;
+      moveDown: (label: string) => string;
+      accountMenu: (label: string) => string;
+      removeTitle: (label: string) => string;
+      removeBody: string;
+      orderNote: string;
     };
   };
 }

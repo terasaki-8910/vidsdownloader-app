@@ -64,6 +64,12 @@ export function formatClock(unixSeconds: number): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
+/** Unix seconds -> the locale's short time, without a leading zero ("1:02" / "1:02 AM"). */
+export function formatShortTime(unixSeconds: number): string {
+  const locale = typeof document === "undefined" ? undefined : document.documentElement.lang || undefined;
+  return new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" }).format(new Date(unixSeconds * 1000));
+}
+
 /** Whether the Unix time falls on the same local calendar day as `now`. */
 export function isSameDay(unixSeconds: number, now: Date): boolean {
   const d = new Date(unixSeconds * 1000);
