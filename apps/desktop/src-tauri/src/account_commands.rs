@@ -1,5 +1,6 @@
 use tauri::{AppHandle, Emitter, State, Url};
 use tauri_plugin_dialog::DialogExt;
+use vids_core::pikpak::SITE_NAME;
 
 use crate::browser::{BrowserBounds, BrowserMode, BrowserProfile};
 use crate::sites::{self, Account, LoginMethod, Site};
@@ -116,9 +117,12 @@ pub async fn account_logout(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let (_, account) = sites::site_and_account(&lock_recover(&state.store), account_id)?;
+    let (site, account) = sites::site_and_account(&lock_recover(&state.store), account_id)?;
     if account.method != LoginMethod::InApp {
         return Err("only in-app accounts can be logged out".to_owned());
+    }
+    if site.name == SITE_NAME {
+        state.pikpak.sign_out();
     }
     state.browser.clear_account(&app, account_id).await?;
     sites::set_account_cookie_status(
@@ -288,11 +292,20 @@ pub async fn login_finish(app: AppHandle, state: State<'_, AppState>) -> Result<
         .browser
         .cookies_for_site(&app, account_id, &site.domains)
         .await?;
+    let mut cookie_count = cookies.len() as u64;
+    if site.name == SITE_NAME {
+        state
+            .pikpak
+            .import_login(&state.browser, &site.domains)
+            .await?;
+        // The login is not in the cookies, so their number says nothing about it.
+        cookie_count = cookie_count.max(1);
+    }
     let now = unix_now();
     let account = sites::set_account_cookie_status(
         &lock_recover(&state.store),
         account_id,
-        Some(cookies.len() as u64),
+        Some(cookie_count),
         Some(now),
         now,
     )?;

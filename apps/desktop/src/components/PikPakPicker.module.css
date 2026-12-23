@@ -1,0 +1,449 @@
+/* The share picker: a large dialog with a fixed header, toolbar and footer around the
+   files. The download button is the one filled control; everything else stays quiet. */
+.picker {
+  width: min(1040px, 100vw - 48px);
+  height: min(760px, 100vh - 48px);
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+
+.picker[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.picker::backdrop {
+  background: var(--scrim);
+}
+
+/* The dialog itself takes the focus at first; a ring around all of it would say nothing. */
+.picker:focus-visible {
+  outline: none;
+}
+
+.header {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px 14px 12px 20px;
+}
+
+.heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.title {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.summary {
+  min-height: 19px;
+  margin: 2px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 14px;
+  font-size: 12.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.toolbar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 0 20px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.search {
+  flex: 1 1 200px;
+  max-width: 320px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  color: var(--muted);
+}
+
+.search:focus-within {
+  border-color: var(--accent);
+}
+
+.search svg {
+  flex: none;
+}
+
+.search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.search input::placeholder {
+  color: var(--muted);
+}
+
+.search input:focus-visible {
+  outline: none;
+}
+
+/* The segmented control of Settings: real radios, so the arrow keys move within it. */
+.segmented {
+  display: flex;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.views {
+  margin-left: auto;
+}
+
+.segment {
+  position: relative;
+  display: flex;
+}
+
+.segment + .segment {
+  border-left: 1px solid var(--line);
+}
+
+.segment > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  font-size: 13px;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.segment input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.segment input:checked + span {
+  background: var(--accent-fill);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.segment input:focus-visible + span {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
+.count {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.notice {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  padding: 5px 20px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.warning {
+  color: var(--danger);
+}
+
+.textButton {
+  flex: none;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.textButton:hover {
+  background: var(--accent-fill);
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  /* No padding on top: files would show above a sticky heading. */
+  padding: 0 16px 12px;
+}
+
+.footer {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+}
+
+.totals {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.total {
+  font-size: 13.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.hiddenCount {
+  font-weight: 400;
+  color: var(--ink-2);
+}
+
+.destination {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.primary,
+.secondary,
+.ghost {
+  flex: none;
+  height: 34px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 7px;
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+
+.primary {
+  min-width: 156px;
+  margin-left: 6px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.primary:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.primary:disabled {
+  background: var(--line-strong);
+  color: var(--muted);
+}
+
+.secondary {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.secondary:hover {
+  filter: brightness(0.97);
+}
+
+.ghost {
+  padding: 0 10px;
+  background: transparent;
+  color: var(--ink-2);
+}
+
+.ghost:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.ghost:disabled {
+  opacity: 0.45;
+}
+
+.message {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+}
+
+.messageTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.messageBody {
+  margin: 0;
+  max-width: 420px;
+  font-size: 13px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.passCodeRow {
+  display: flex;
+  gap: 8px;
+  width: min(340px, 100%);
+}
+
+.passCodeRow .primary {
+  min-width: 0;
+  margin: 0;
+}
+
+.passCode {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.passCode[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.fieldError {
+  min-height: 18px;
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+/* Cards to come, in the picture view's grid. */
+.skeleton {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 16px;
+  padding: 10px 4px;
+  border-top: 1px solid var(--line);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+.skeletonCard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skeletonCard span {
+  height: 10px;
+  border-radius: 4px;
+  background: var(--track);
+}
+
+.skeletonCard span:first-child {
+  height: auto;
+  aspect-ratio: 16 / 9;
+  border-radius: 7px;
+  background: var(--thumb);
+}
+
+.skeletonCard span:last-child {
+  width: 40%;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton {
+    animation: none;
+  }
+}
+
+@media (max-width: 639px) {
+  .picker {
+    width: 100vw;
+    height: 100vh;
+    margin: 0;
+    border-radius: 0;
+  }
+
+  .search {
+    flex-basis: 100%;
+    max-width: none;
+  }
+
+  .header,
+  .toolbar,
+  .notice,
+  .footer {
+    padding-left: 14px;
+  }
+
+  .toolbar,
+  .notice,
+  .footer {
+    padding-right: 14px;
+  }
+
+  .body {
+    padding: 0 10px 12px;
+  }
+}

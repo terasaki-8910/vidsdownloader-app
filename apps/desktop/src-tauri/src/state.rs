@@ -15,7 +15,7 @@ use vids_core::tools::{Tool, ToolManager};
 use vids_core::types::{ErrorCategory, JobPhase};
 
 use crate::models::Settings;
-use crate::{browser, collect_probe, collector, flow, notify, page_media, sites, sources};
+use crate::{browser, collect_probe, collector, flow, notify, page_media, pikpak, sites, sources};
 
 #[cfg(target_os = "windows")]
 pub const TARGET_OS: TargetOs = TargetOs::Windows;
@@ -31,6 +31,7 @@ pub struct ShellExecutor {
     pub app: AppHandle,
     pub browser: Arc<browser::BrowserManager>,
     pub page_media: Arc<dyn page_media::PageMediaFinder>,
+    pub pikpak: vids_core::pikpak::Downloader,
 }
 
 trait AttemptRunner: Send + Sync {
@@ -51,6 +52,19 @@ impl AttemptRunner for YtDlpExecutor {
 
 impl JobExecutor for ShellExecutor {
     async fn run(&self, mut job: JobContext) -> Result<JobOutcome, JobFailure> {
+        // A file of a PikPak share needs neither tools nor cookies.
+        if job
+            .options
+            .get("pikpak")
+            .is_some_and(|value| !value.is_null())
+        {
+            let options =
+                serde_json::from_value(job.options.clone()).map_err(|error| JobFailure {
+                    category: ErrorCategory::Unknown,
+                    message: format!("could not read job options: {error}"),
+                })?;
+            return self.pikpak.run(&job, options).await;
+        }
         // A page's own images are saved over HTTP by the executor itself: no tools needed.
         let page_images = job
             .options
@@ -462,6 +476,7 @@ pub struct AppState {
     pub flow: Arc<flow::FlowManager>,
     pub sources: Arc<sources::SourceManager>,
     pub notifier: notify::Notifier,
+    pub pikpak: pikpak::PikPakState,
 }
 
 pub fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -528,6 +543,7 @@ mod tests {
             }),
             page_media: None,
             page_media_choices: Vec::new(),
+            pikpak: None,
             cookie_domains: Vec::new(),
         })
         .unwrap()

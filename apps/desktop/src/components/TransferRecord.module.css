@@ -1,0 +1,66 @@
+/* The download record: a quiet, compact table that fits the 360px detail panel. */
+.record {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.record summary {
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.summary {
+  margin: 8px 0;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.table th {
+  padding: 0 0 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.table th + th,
+.table td + td {
+  padding-left: 8px;
+}
+
+.table td {
+  padding-top: 4px;
+  padding-bottom: 0;
+  vertical-align: baseline;
+}
+
+.table td:first-child {
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.table .number {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.table .detailRow td {
+  padding-top: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.table td.error {
+  color: var(--danger);
+}
+
+.copy {
+  margin-top: 10px;
+}

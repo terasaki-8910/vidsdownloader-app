@@ -289,6 +289,8 @@ fn error_reason(category: ErrorCategory, language: Language) -> &'static str {
             ErrorCategory::ExtractorBroken => "サイトの仕様変更に対応できていません",
             ErrorCategory::Network => "通信エラーが発生しました",
             ErrorCategory::Postprocess => "後処理に失敗しました",
+            ErrorCategory::DriveFull => "PikPakのドライブに空きがありません",
+            ErrorCategory::DiskFull => "保存先の空き容量が足りません",
             ErrorCategory::Unknown => "不明なエラーが発生しました",
         },
         Language::En => match category {
@@ -305,6 +307,8 @@ fn error_reason(category: ErrorCategory, language: Language) -> &'static str {
             ErrorCategory::ExtractorBroken => "The site's layout changed; not yet supported",
             ErrorCategory::Network => "A network error occurred",
             ErrorCategory::Postprocess => "Post-processing failed",
+            ErrorCategory::DriveFull => "Your PikPak drive is full",
+            ErrorCategory::DiskFull => "Not enough free space in the destination",
             ErrorCategory::Unknown => "An unknown error occurred",
         },
     }
@@ -1109,6 +1113,8 @@ mod tests {
             (ErrorCategory::ExtractorBroken, "ExtractorBroken"),
             (ErrorCategory::Network, "Network"),
             (ErrorCategory::Postprocess, "Postprocess"),
+            (ErrorCategory::DriveFull, "DriveFull"),
+            (ErrorCategory::DiskFull, "DiskFull"),
             (ErrorCategory::Unknown, "Unknown"),
         ] {
             let ja_line = format!("{name}: \"{}\",", error_reason(category, Language::Ja));

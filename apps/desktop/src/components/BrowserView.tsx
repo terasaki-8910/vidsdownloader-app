@@ -2,17 +2,18 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronRight,
   Crosshair,
   Globe,
   KeyRound,
   LayoutGrid,
   LayoutList,
+  ListChecks,
   ListFilter,
   LocateFixed,
   Lock,
   MousePointerClick,
-  ChevronDown,
-  ChevronRight,
   Plus,
   Repeat2,
   RotateCw,
@@ -34,6 +35,8 @@ import { ipc, usesMockIpc } from "../ipc";
 import { useT } from "../i18n/I18nContext";
 import type { Translations } from "../i18n/types";
 import { IMAGES_SHAPE, PLAYED_SHAPE } from "../lib/collect";
+import { isPikPakShareUrl, PIKPAK_LOGIN_MISSING } from "../lib/pikpak";
+import { usePikPak } from "../state/PikPakContext";
 import {
   NO_FILTER,
   SAMPLE_FILTER,
@@ -116,6 +119,7 @@ export function BrowserView({ onOpenSites }: BrowserViewProps) {
   const t = useT();
   const { settings } = useSettings();
   const { enqueue, enqueuePageImages, enqueuePageMedia } = useJobs();
+  const { openShare } = usePikPak();
   const { flowRequest } = useNavigation();
   const { sites, browser, browserError, openUrl, showStartPage, finishLogin, cancelLogin, collectRequest, clearCollectRequest } =
     useSites();
@@ -698,9 +702,10 @@ ${collect.shape}` : null;
   async function addPage() {
     if (!browser.url || !settings) return;
     try {
-      await enqueue([browser.url], settings.defaultPreset);
+      const ids = await enqueue([browser.url], settings.defaultPreset);
       setLocalError(null);
-      setAdded(true);
+      // A PikPak share queues nothing here: the picker opens instead.
+      if (ids.length > 0) setAdded(true);
     } catch (error) {
       setLocalError(errorMessage(error));
     }
@@ -1220,7 +1225,9 @@ ${collect.shape}` : null;
   const pageActionsShown = pageOpen && !isLogin;
   const pageSaved = browser.url !== null && savedPages.some((page) => page.url === savedPageUrl(browser.url ?? ""));
   const loginSiteName = site?.name ?? (browser.url ? safeHost(browser.url) : "");
-  const message = localError ?? (browserError ? t.browser.failed(browserError) : null);
+  const message =
+    localError ??
+    (browserError === PIKPAK_LOGIN_MISSING ? t.pikpak.loginMissing : browserError ? t.browser.failed(browserError) : null);
 
   // The chips under the head: one per condition that is set, each removes its condition.
   const filterChips: { key: string; label: string; remove: () => void }[] = [];
@@ -1312,6 +1319,13 @@ ${collect.shape}` : null;
         </div>
 
         <div className={styles.actionGroup}>
+          {pageOpen && !isLogin && browser.url && isPikPakShareUrl(browser.url) && (
+            <button type="button" className={styles.secondary} onClick={() => openShare(browser.url!)}>
+              <ListChecks size={16} aria-hidden />
+              {t.pikpak.openFromShare}
+            </button>
+          )}
+
           {pageOpen && !isLogin && (
             <button type="button" className={styles.secondary} onClick={() => void startCollect()}>
               <LayoutGrid size={16} aria-hidden />

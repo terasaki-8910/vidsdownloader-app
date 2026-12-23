@@ -25,6 +25,7 @@ use crate::gallery_dl::{self, GalleryPost};
 use crate::naming::{self, NameTemplate, NamingContext, NamingError, TargetOs, VideoInfo};
 use crate::page_images::{self, ImageError, ImageFetcher, PageImage, PageImages};
 use crate::parse::{ExpectedStream, ProgressAggregator};
+use crate::pikpak::PikPakItem;
 use crate::queue::{
     AlreadySaved, CancelToken, JobContext, JobDetails, JobExecutor, JobFailure, JobOutcome,
     ListEntry,
@@ -97,6 +98,10 @@ pub struct JobOptions {
     /// the user chooses one; `page_media` retains the page facts meanwhile.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub page_media_choices: Vec<PageMediaChoice>,
+    /// A file chosen from a PikPak share: the job downloads it over HTTP without yt-dlp
+    /// (`crate::pikpak`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pikpak: Option<PikPakItem>,
     /// The domains `cookies` belong to (the matched site's). A page-images job sends
     /// cookies only to these hosts and their subdomains; with none listed it sends none.
     /// Set per attempt by whoever prepares the cookies, never stored with the job.
@@ -1464,7 +1469,7 @@ fn no_image_saved(failed: &[ImageError], total: usize) -> JobFailure {
     }
 }
 
-fn already_saved_outcome(saved: AlreadySaved) -> JobOutcome {
+pub(crate) fn already_saved_outcome(saved: AlreadySaved) -> JobOutcome {
     JobOutcome {
         output_path: None,
         skipped: Some("already saved".to_owned()),

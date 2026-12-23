@@ -90,6 +90,10 @@ pub enum ErrorCategory {
     ExtractorBroken,
     Network,
     Postprocess,
+    /// The user's own PikPak drive has no room for the copy a download needs.
+    DriveFull,
+    /// The disk the file is saved on is full.
+    DiskFull,
     Unknown,
 }
 
@@ -98,6 +102,18 @@ pub enum ErrorCategory {
 #[serde(rename_all = "camelCase")]
 pub enum JobPhase {
     PageSearch,
+}
+
+/// A download that stopped and waits before it goes on by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryWait {
+    /// Failures in a row without progress in between, from 1.
+    pub count: u32,
+    /// Unix seconds of the next try.
+    pub resume_at: i64,
+    /// What went wrong, in English, without URLs or tokens.
+    pub reason: String,
 }
 
 /// A parsed line of yt-dlp output.

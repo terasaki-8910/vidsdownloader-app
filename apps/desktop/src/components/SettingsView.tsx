@@ -8,18 +8,20 @@ import { useTools } from "../state/ToolsContext";
 import { IS_MAC } from "../lib/platform";
 import { AD_BLOCK_AVAILABLE, AdBlockSection } from "./AdBlockSection";
 import { NotifyGroup } from "./NotifyGroup";
+import { PikPakSection } from "./PikPakSection";
 import { SitesSection } from "./SitesSection";
 import { Switch } from "./Switch";
 import { UpdatesSection } from "./UpdatesSection";
 import styles from "./SettingsView.module.css";
 
-export type SettingsSection = "general" | "sites" | "adblock" | "tools" | "updates";
+export type SettingsSection = "general" | "sites" | "pikpak" | "adblock" | "tools" | "updates";
 
 interface SettingsViewProps {
   section: SettingsSection;
   onChangeSection: (section: SettingsSection) => void;
   /** Opens the in-app browser on an account's login page. */
   onLogin: (siteId: number, accountId: number) => void;
+  onPikPakLogin: () => void;
 }
 
 const PRESETS: Preset[] = ["best", "upTo1080", "upTo720", "compatibilityH264", "audioM4a", "audioMp3"];
@@ -32,13 +34,14 @@ const AUTO_CHECKS: SourceAutoCheck[] = ["off", "hourly", "sixHours", "daily"];
  * scrolls inside the main area. Ad blocking is Windows-only for now, so its section is
  * neither listed nor shown elsewhere.
  */
-export function SettingsView({ section, onChangeSection, onLogin }: SettingsViewProps) {
+export function SettingsView({ section, onChangeSection, onLogin, onPikPakLogin }: SettingsViewProps) {
   const t = useT();
   const titleId = useId();
 
   const items: Array<{ id: SettingsSection; label: string }> = [
     { id: "general", label: t.settings.generalSection },
     { id: "sites", label: t.settings.sitesSection },
+    { id: "pikpak", label: t.pikpak.section },
     ...(AD_BLOCK_AVAILABLE ? [{ id: "adblock" as const, label: t.settings.adBlockSection }] : []),
     { id: "tools", label: t.settings.toolsSection },
     { id: "updates", label: t.settings.updatesSection },
@@ -72,6 +75,8 @@ export function SettingsView({ section, onChangeSection, onLogin }: SettingsView
               <GeneralSection />
             ) : current === "sites" ? (
               <SitesSection onLogin={onLogin} />
+            ) : current === "pikpak" ? (
+              <PikPakSection onLogin={onPikPakLogin} />
             ) : current === "adblock" ? (
               <AdBlockSection />
             ) : current === "updates" ? (

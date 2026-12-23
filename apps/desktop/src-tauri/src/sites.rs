@@ -109,6 +109,12 @@ const BUILTIN_SITES: &[BuiltinSite] = &[
         domains: &["bilibili.com"],
         login_url: "https://passport.bilibili.com/login",
     },
+    // Its login is more than cookies: the app takes it over when the login ends (pikpak.rs).
+    BuiltinSite {
+        name: vids_core::pikpak::SITE_NAME,
+        domains: &["mypikpak.com", "mypikpak.net"],
+        login_url: "https://mypikpak.com/drive/login",
+    },
 ];
 
 pub fn seed_builtin_sites(store: &Store, now: i64) -> Result<(), String> {
@@ -408,7 +414,7 @@ fn strip_www(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-fn host_matches_domain(host: &str, domain: &str) -> bool {
+pub(crate) fn host_matches_domain(host: &str, domain: &str) -> bool {
     let host = host.trim_end_matches('.');
     let domain = domain.trim().trim_matches('.');
     host.eq_ignore_ascii_case(domain)
@@ -521,7 +527,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         seed_builtin_sites(&store, 10).unwrap();
         let first = list_sites(&store).unwrap();
-        assert_eq!(first.len(), 5);
+        assert_eq!(first.len(), 6);
         assert!(first.iter().all(|site| site.accounts.len() == 1));
         seed_builtin_sites(&store, 20).unwrap();
         assert_eq!(list_sites(&store).unwrap(), first);

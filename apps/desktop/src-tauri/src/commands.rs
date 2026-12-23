@@ -32,6 +32,7 @@ use crate::methods::{QueueMethod, method_options, record_method_use as record_us
 use crate::models::{
     JobRemoved, JobRow, LibraryRow, Preset, Settings, ToolId, ToolPhase, ToolProgress, ToolStatus,
 };
+use crate::pikpak;
 use crate::sites;
 use crate::state::{AppState, ShellExecutor, TARGET_OS, lock_recover};
 
@@ -424,6 +425,7 @@ pub(crate) fn job_options(
         page_images: None,
         page_media: None,
         page_media_choices: Vec::new(),
+        pikpak: None,
         cookie_domains: Vec::new(),
     }
 }
@@ -450,7 +452,9 @@ pub async fn jobs_remove(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let partial_files = pikpak::partial_files(&state.store, &ids);
     let outcome = remove_rows_and_saved_videos(&state.store, &state.queue, &ids).await?;
+    pikpak::discard_partial_files(&partial_files, &outcome.removed);
     if outcome.erased_job_ids.is_empty() {
         return Ok(());
     }
@@ -736,6 +740,7 @@ pub async fn set_settings(settings: Settings, state: State<'_, AppState>) -> Res
         .map_err(|error| error.to_string())?;
     *lock_recover(&state.settings) = settings.clone();
     state.queue.set_concurrency(settings.concurrency as usize);
+    state.pikpak.apply(settings.pikpak);
     Ok(())
 }
 
@@ -962,6 +967,7 @@ fn event_job_id(event: &QueueEvent) -> JobId {
         | QueueEvent::StateChanged { id, .. }
         | QueueEvent::Progress { id, .. }
         | QueueEvent::Phase { id, .. }
+        | QueueEvent::Retry { id, .. }
         | QueueEvent::Details { id, .. }
         | QueueEvent::Transfer { id, .. }
         | QueueEvent::TransitionRejected { id, .. }

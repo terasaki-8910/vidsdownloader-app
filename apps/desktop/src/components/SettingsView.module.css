@@ -247,6 +247,15 @@
   font-size: 13px;
 }
 
+.accountLine {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
 .secondaryButton {
   height: 34px;
   padding: 0 16px;

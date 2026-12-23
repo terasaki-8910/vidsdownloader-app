@@ -45,11 +45,13 @@ import type {
   SourceRow,
   ToolId,
   ToolStatus,
+  TransferLogEntry,
   UpdateDownloadEvent,
   UpdateInfo,
 } from "./contract";
 import type { IpcClient, UpdaterClient } from "./types";
 import { readDebugHash } from "../lib/debugHash";
+import { mockPikPakChosen, mockPikPakClose, mockPikPakOpen } from "./mockPikPak";
 import { IMAGES_SHAPE, PLAYED_SHAPE } from "../lib/collect";
 
 /** What the mock's update check finds (#mockUpdate=); also how the seeded queue starts. */
@@ -100,6 +102,8 @@ const listeners: { [K in keyof Events]: Set<(payload: Events[K]) => void> } = {
   "library-updated": new Set(),
   "source-updated": new Set(),
   "source-removed": new Set(),
+  "pikpak-listing": new Set(),
+  "pikpak-account": new Set(),
 };
 
 function emit<K extends keyof Events>(event: K, payload: Events[K]): void {
@@ -136,6 +140,7 @@ let settings: Settings = {
   notify: { enabled: true, done: true, failed: true, found: true },
   skippedUpdateVersion: MOCK_UPDATE === "skipped" ? "0.2.0" : null,
   downloadsOrder: "added",
+  pikpak: { parallelFiles: 2, connectionsPerFile: 2, removeCopies: false },
 };
 
 // ---------------------------------------------------------------------------
@@ -153,12 +158,86 @@ export let lastExternalUrl: string | null = null;
 const tzOffsetByJobId = new Map<number, number>();
 const presetByJobId = new Map<number, Preset>();
 const destDirByJobId = new Map<number, string>();
+/** Where the jobs of a PikPak share are saved: under the share's and the file's own folders. */
+const pikpakPathByJobId = new Map<number, string>();
 
 function seedJob(
-  row: Omit<JobRow, "listCount" | "listTotal" | "alreadySaved" | "libraryId" | "phase" | "commentsCount" | "pageMediaChoices"> &
-    Partial<Pick<JobRow, "listCount" | "listTotal" | "alreadySaved" | "libraryId" | "pageMediaChoices">>,
+  row: Omit<
+    JobRow,
+    "listCount" | "listTotal" | "alreadySaved" | "libraryId" | "phase" | "commentsCount" | "pageMediaChoices" | "retry"
+  > &
+    Partial<Pick<JobRow, "listCount" | "listTotal" | "alreadySaved" | "libraryId" | "pageMediaChoices" | "retry">>,
 ): void {
-  jobs.set(row.id, { listCount: null, listTotal: null, alreadySaved: null, libraryId: null, phase: null, commentsCount: null, pageMediaChoices: [], ...row });
+  jobs.set(row.id, { listCount: null, listTotal: null, alreadySaved: null, libraryId: null, phase: null, commentsCount: null, pageMediaChoices: [], retry: null, ...row });
+}
+
+/** #pikpakRetry=1: a PikPak download waiting to try again, first in the queue, with its record. */
+const RETRY_JOB_ID = 17;
+const RETRY_WAIT_S = 30;
+const RETRY_TOTAL = 3 * 1024 * 1024 * 1024;
+
+function mockTransferLog(): TransferLogEntry[] {
+  const now = Math.floor(Date.now() / 1000);
+  const line = (
+    secondsAgo: number,
+    kind: TransferLogEntry["kind"],
+    share: number,
+    patch: Partial<TransferLogEntry> = {},
+  ): TransferLogEntry => ({
+    at: now - secondsAgo,
+    kind,
+    httpStatus: null,
+    message: "",
+    downloadedBytes: Math.round(RETRY_TOTAL * share),
+    totalBytes: RETRY_TOTAL,
+    retries: 0,
+    linkRefreshes: 0,
+    bytesPerS: null,
+    ...patch,
+  });
+  const speed = (mb: number) => Math.round(mb * 1024 * 1024);
+  return [
+    line(312, "started", 0),
+    line(214, "error", 0.21, { httpStatus: 403, message: "the download link has expired", bytesPerS: speed(6.6) }),
+    line(213, "linkRefreshed", 0.21, { linkRefreshes: 1 }),
+    line(208, "retry", 0.21, { retries: 1, linkRefreshes: 1 }),
+    line(131, "error", 0.33, { message: "connection reset by peer", bytesPerS: speed(8.9), linkRefreshes: 1 }),
+    line(116, "retry", 0.33, { retries: 2, linkRefreshes: 1 }),
+    line(12, "error", 0.42, { httpStatus: 503, message: "service unavailable", bytesPerS: speed(8.2), linkRefreshes: 1 }),
+    line(5, "retry", 0.42, { retries: 3, linkRefreshes: 1 }),
+  ];
+}
+
+if (readDebugHash().pikpakRetry) {
+  seedJob({
+    id: RETRY_JOB_ID,
+    url: "https://mypikpak.com/s/open/walk-7",
+    state: "Downloading",
+    attempt: 1,
+    progress: 0.42,
+    speedBytesPerS: null,
+    etaS: null,
+    error: null,
+    retry: { count: 3, resumeAt: Math.floor(Date.now() / 1000) + RETRY_WAIT_S, reason: "HTTP 503" },
+    details: details({
+      title: "散歩 2026-05-23.mp4",
+      site: "PikPak",
+      durationS: 867,
+      thumbnailUrl: "/mock-assets/page-2.jpg",
+    }),
+    outputPath: null,
+    skipped: null,
+  });
+  nextJobId = RETRY_JOB_ID + 1;
+  setTimeout(
+    () => {
+      if (jobs.get(RETRY_JOB_ID)?.retry) {
+        update(RETRY_JOB_ID, { retry: null, speedBytesPerS: 8 * 1024 * 1024 });
+        void runLifecycle(RETRY_JOB_ID, { fromProgress: 0.42, skipProbe: true });
+      }
+    },
+    (RETRY_WAIT_S + 4) * 1000,
+  );
 }
 
 seedJob({
@@ -653,7 +732,9 @@ function finishDownload(id: number): void {
   const idMatch = /\/watch\/([a-z0-9]+)/i.exec(job.url) ?? /v=([\w-]+)/.exec(job.url);
   const videoId = idMatch?.[1] ?? String(id);
   const commentsOnly = presetByJobId.get(id) === "commentsOnly";
-  const outputPath = `${destDirByJobId.get(id) ?? settings.downloadDir}\\${folder}\\${dateStr} ${title} [${videoId}]${commentsOnly ? ".comments.json" : ".mp4"}`;
+  const outputPath =
+    pikpakPathByJobId.get(id) ??
+    `${destDirByJobId.get(id) ?? settings.downloadDir}\\${folder}\\${dateStr} ${title} [${videoId}]${commentsOnly ? ".comments.json" : ".mp4"}`;
   update(id, { state: "Done", progress: 1, outputPath, commentsCount: commentsOnly ? 1250 : null, libraryId: commentsOnly ? null : id === 2 ? 9 : job.libraryId });
   maybeStartNext();
 }
@@ -1008,6 +1089,7 @@ const sites: Site[] = [
   newSite("X", ["x.com", "twitter.com"], "https://x.com/i/flow/login", true),
   newSite("Twitch", ["twitch.tv"], "https://www.twitch.tv/login", true),
   newSite("Bilibili", ["bilibili.com"], "https://passport.bilibili.com/login", true),
+  newSite("PikPak", ["mypikpak.com", "mypikpak.net"], "https://mypikpak.com/drive/login", true),
   // Two sites the user added themselves (not built in, so their rows show the trash button):
   // note has no login yet, Vimeo is logged in.
   newSite("note", ["note.com"], "https://note.com/login", false),
@@ -2132,8 +2214,77 @@ function eraseLibraryRow(row: LibraryRow, tied: JobRow[]): void {
 // without fighting TS over a generic indexed-access type per branch. The thin
 // `call` wrapper below is the only place that asserts the real contract types,
 // once, at the boundary.
+let pikpakSignedIn = readDebugHash().pikpakAccountIn ?? false;
+
+function setPikPakSignedIn(signedIn: boolean): void {
+  pikpakSignedIn = signedIn;
+  emit("pikpak-account", { signedIn });
+}
+
 async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
   switch (cmd) {
+    case "pikpak_account":
+      return { signedIn: pikpakSignedIn };
+
+    case "pikpak_sign_out":
+      setPikPakSignedIn(false);
+      return null;
+
+    case "pikpak_open": {
+      const { url, passCode } = args as Commands["pikpak_open"]["args"];
+      return mockPikPakOpen(url, passCode, (event) => emit("pikpak-listing", event));
+    }
+
+    case "pikpak_close":
+      mockPikPakClose((args as Commands["pikpak_close"]["args"]).token);
+      return null;
+
+    case "pikpak_enqueue": {
+      const { token, fileIds } = args as Commands["pikpak_enqueue"]["args"];
+      const share = mockPikPakChosen(token, fileIds);
+      const ids: number[] = [];
+      for (const file of share.files) {
+        const id = nextJobId++;
+        pikpakPathByJobId.set(id, [settings.downloadDir, "PikPak", share.title, ...file.folder, file.name].join("\\"));
+        const row: JobRow = {
+          id,
+          url: `https://mypikpak.com/s/open/${file.id}`,
+          state: "Queued",
+          attempt: 0,
+          progress: null,
+          phase: null,
+          retry: null,
+          speedBytesPerS: null,
+          etaS: null,
+          error: null,
+          details: details({
+            title: file.name,
+            site: "PikPak",
+            durationS: file.durationS,
+            thumbnailUrl: file.thumbnailUrl,
+          }),
+          outputPath: null,
+          commentsCount: null,
+          libraryId: null,
+          skipped: null,
+          listCount: null,
+          listTotal: null,
+          alreadySaved: null,
+          pageMediaChoices: [],
+        };
+        jobs.set(id, row);
+        emit("job-updated", row);
+        ids.push(id);
+      }
+      maybeStartNext();
+      return ids;
+    }
+
+    case "job_transfer_log": {
+      const { id } = args as Commands["job_transfer_log"]["args"];
+      return id === RETRY_JOB_ID && readDebugHash().pikpakRetry ? mockTransferLog() : [];
+    }
+
     case "queue_snapshot":
       return [...jobs.values()];
 
@@ -2165,6 +2316,7 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
           listTotal: null,
           alreadySaved: null,
           pageMediaChoices: [],
+          retry: null,
         };
         jobs.set(id, row);
         emit("job-updated", row);
@@ -2203,6 +2355,7 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
         listTotal: null,
         alreadySaved: null,
         pageMediaChoices: [],
+        retry: null,
       };
       jobs.set(id, row);
       emit("job-updated", row);
@@ -2242,6 +2395,7 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
           listTotal: null,
           alreadySaved: null,
           pageMediaChoices: [],
+          retry: null,
         };
         jobs.set(id, row);
         emit("job-updated", row);
@@ -2259,6 +2413,7 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
         update(id, {
           state: "Canceled",
           phase: null,
+          retry: null,
           progress: null,
           speedBytesPerS: null,
           etaS: null,
@@ -2670,8 +2825,10 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
       const { account } = accountById(browserState.accountId);
       account.cookieCount = 14 + Math.floor(Math.random() * 12);
       account.updatedAt = nowSeconds();
+      const pikpak = accountById(browserState.accountId).site.domains.includes("mypikpak.com");
       startPage();
       emitSites();
+      if (pikpak) setPikPakSignedIn(true);
       return { ...account };
     }
 

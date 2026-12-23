@@ -10,6 +10,7 @@ import { errorMessage } from "../lib/url";
 import { useNavigation } from "../state/NavigationContext";
 import { COMMENTS_ONLY_UNSUPPORTED, JobStateLine } from "./JobStateLine";
 import { MiniPlayer } from "./MiniPlayer";
+import { TransferRecord } from "./TransferRecord";
 import secondaryStyles from "./SitesSection.module.css";
 import styles from "./DetailBody.module.css";
 
@@ -134,6 +135,8 @@ export function DetailBody({ job, preset, onCancel, onRetry, onReveal, onLogin, 
           )}
         </dl>
       )}
+
+      <TransferRecord job={job} />
 
       {action && (
         <div className={styles.actions}>

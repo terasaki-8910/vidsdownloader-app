@@ -8,12 +8,14 @@ import { DownloadsView } from "./components/DownloadsView";
 import { LibraryView } from "./components/LibraryView";
 import { MethodsView } from "./components/MethodsView";
 import { PageMediaChoiceDialog } from "./components/PageMediaChoiceDialog";
+import { PikPakPicker } from "./components/PikPakPicker";
 import { Sidebar, type View } from "./components/Sidebar";
 import { SettingsView, type SettingsSection } from "./components/SettingsView";
 import { SourceFirstDialog } from "./components/SourceFirstDialog";
 import { SourcesView } from "./components/SourcesView";
 import { UpdateDialogHost } from "./components/UpdateDialog";
 import { useMediaQuery } from "./hooks/useMediaQuery";
+import { usePikPakLogin } from "./hooks/usePikPakLogin";
 import { I18nProvider } from "./i18n/I18nContext";
 import { ipc } from "./ipc";
 import type { JobRow } from "./ipc/contract";
@@ -23,6 +25,7 @@ import { activeJobCount } from "./lib/jobStats";
 import { revealPath } from "./lib/reveal";
 import { JobsProvider, useJobs } from "./state/JobsContext";
 import { NavigationContext } from "./state/NavigationContext";
+import { PikPakProvider, usePikPak } from "./state/PikPakContext";
 import { PlayerProvider } from "./state/PlayerContext";
 import { SettingsProvider, useSettings } from "./state/SettingsContext";
 import { SitesProvider, useSites } from "./state/SitesContext";
@@ -34,19 +37,21 @@ import styles from "./App.module.css";
 export default function App() {
   return (
     <SettingsProvider>
-      <JobsProvider>
-        <SitesProvider>
-          <ToolsProvider>
-            <PlayerProvider>
-              <SourcesProvider>
-                <UpdatesProvider>
-                  <LocalizedShell />
-                </UpdatesProvider>
-              </SourcesProvider>
-            </PlayerProvider>
-          </ToolsProvider>
-        </SitesProvider>
-      </JobsProvider>
+      <PikPakProvider>
+        <JobsProvider>
+          <SitesProvider>
+            <ToolsProvider>
+              <PlayerProvider>
+                <SourcesProvider>
+                  <UpdatesProvider>
+                    <LocalizedShell />
+                  </UpdatesProvider>
+                </SourcesProvider>
+              </PlayerProvider>
+            </ToolsProvider>
+          </SitesProvider>
+        </JobsProvider>
+      </PikPakProvider>
     </SettingsProvider>
   );
 }
@@ -67,6 +72,7 @@ function AppShell() {
   const { browser, loginForJob, startLogin, showStartPage, openUrl, requestCollect } = useSites();
   const { firstCheck } = useSources();
   const { dialog: updateDialog } = useUpdates();
+  const { session: pikpakShare, openShare } = usePikPak();
 
   const [view, setView] = useState<View>("downloads");
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
@@ -80,6 +86,7 @@ function AppShell() {
   const urlFieldRef = useRef<HTMLTextAreaElement>(null);
   const appliedSettingsHash = useRef(false);
   const appliedSheetHash = useRef(false);
+  const appliedShareHash = useRef(false);
 
   // SPEC "GUI": layout slides to B (detail panel) from ~1320px wide.
   const isWide = useMediaQuery("(min-width: 1320px)");
@@ -112,8 +119,9 @@ function AppShell() {
   // A page opening re-sends the value because Rust resets its flag when a
   // login ends or is cancelled. The first-check question of a source registered from the
   // collect tray is a dialog too, and the page would be drawn over it; so is the update dialog
-  // (asking again once the queue is idle can open it on any destination).
-  const browserVisible = view === "browser" && !sheetOpen && firstCheck === null && updateDialog === null;
+  // (asking again once the queue is idle can open it on any destination). So is the share picker.
+  const browserVisible =
+    view === "browser" && !sheetOpen && firstCheck === null && updateDialog === null && pikpakShare === null;
   const browserPageOpen = browser.url !== null;
   useEffect(() => {
     ipc.call("browser_set_visible", { visible: browserVisible }).catch(() => {});
@@ -146,6 +154,14 @@ function AppShell() {
     }
   }, [settings, updateSettings]);
 
+  // Debug-only: #pikpak=<state> opens the share picker at start (see lib/debugHash.ts).
+  useEffect(() => {
+    if (appliedShareHash.current || !settings) return;
+    appliedShareHash.current = true;
+    const { pikpak } = readDebugHash();
+    if (pikpak) openShare(`https://mypikpak.com/s/${pikpak}`);
+  }, [settings, openShare]);
+
   // #sheet=1 / #detailJob=<id> need a job to select, so they wait for the
   // queue snapshot to have loaded.
   useEffect(() => {
@@ -168,6 +184,15 @@ function AppShell() {
       setSheetOpen(false);
     }
   }, [jobs, selectedJobId]);
+
+  const loginToPikPak = usePikPakLogin({
+    view,
+    showView: (next) => {
+      setSheetOpen(false);
+      setView(next);
+    },
+    onNeedsSettings: () => openSettings("sites"),
+  });
 
   if (!settings) return null;
 
@@ -283,6 +308,7 @@ function AppShell() {
               section={settingsSection}
               onChangeSection={setSettingsSection}
               onLogin={(siteId, accountId) => void handleStartLogin(siteId, accountId)}
+              onPikPakLogin={() => void loginToPikPak()}
             />
           )}
 
@@ -303,6 +329,17 @@ function AppShell() {
         </main>
 
         <SourceFirstDialog />
+        {pikpakShare && (
+          <PikPakPicker
+            key={pikpakShare.key}
+            session={pikpakShare}
+            onQueued={() => {
+              setSheetOpen(false);
+              setView("downloads");
+            }}
+            onLogin={(selected) => void loginToPikPak(selected)}
+          />
+        )}
         <UpdateDialogHost />
         {mediaChoiceJob && (
           <PageMediaChoiceDialog

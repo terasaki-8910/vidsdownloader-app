@@ -55,8 +55,8 @@ interface SitesContextValue {
   openUrl: (url: string) => Promise<void>;
   /** Closes the page and shows the site list (not while a login is in progress). */
   showStartPage: () => Promise<void>;
-  /** Opens the site's login page for the account. */
-  startLogin: (siteId: number, accountId: number) => Promise<void>;
+  /** Opens the site's login page for the account; false when it could not. */
+  startLogin: (siteId: number, accountId: number) => Promise<boolean>;
   /** Saves the login and, if jobs were waiting for the site, retries them. */
   finishLogin: () => Promise<void>;
   cancelLogin: () => Promise<void>;
@@ -190,8 +190,10 @@ export function SitesProvider({ children }: { children: ReactNode }) {
     setBrowserError(null);
     try {
       await ipc.call("login_start", { siteId, accountId });
+      return true;
     } catch (error) {
       setBrowserError(errorMessage(error));
+      return false;
     }
   }, []);
 

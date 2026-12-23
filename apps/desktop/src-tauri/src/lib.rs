@@ -15,6 +15,7 @@ mod methods;
 mod models;
 mod notify;
 mod page_media;
+mod pikpak;
 mod saved_pages;
 mod site_probe;
 mod sites;
@@ -63,6 +64,10 @@ use crate::library_commands::{
 use crate::login_import::{firefox_import, firefox_profiles_info};
 use crate::methods::{method_delete, method_rename, method_set_options, methods_list};
 use crate::models::Settings;
+use crate::pikpak::{
+    PikPakState, job_transfer_log, pikpak_account, pikpak_close, pikpak_enqueue, pikpak_open,
+    pikpak_sign_out,
+};
 use crate::saved_pages::{saved_page_add, saved_page_list, saved_page_remove, saved_page_rename};
 use crate::site_probe::site_probe;
 use crate::sources::{
@@ -97,6 +102,7 @@ fn initialize(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn Error>> {
         store.set_setting("app", &settings)?;
     }
 
+    let pikpak = PikPakState::new(app.handle(), &store, &data_dir, settings.pikpak);
     let store = Arc::new(Mutex::new(store));
     let tools = Arc::new(ToolManager::new(data_dir.join("tools")));
     let browser_root = data_dir.join("browser");
@@ -131,6 +137,7 @@ fn initialize(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn Error>> {
             app: app.handle().clone(),
             browser: Arc::clone(&browser),
             page_media,
+            pikpak: pikpak.downloader(Arc::clone(&store)),
         },
         settings.concurrency as usize,
         Arc::clone(&store),
@@ -157,6 +164,7 @@ fn initialize(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn Error>> {
         flow,
         sources: Arc::clone(&sources),
         notifier: notifier.clone(),
+        pikpak,
     });
     tauri::async_runtime::spawn(forward_queue_events(
         event_queue,
@@ -276,6 +284,12 @@ pub fn run() {
             source_rename,
             source_set_options,
             source_delete,
+            pikpak_account,
+            pikpak_sign_out,
+            pikpak_open,
+            pikpak_close,
+            pikpak_enqueue,
+            job_transfer_log,
         ]);
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("vdlmedia", |context, request, responder| {

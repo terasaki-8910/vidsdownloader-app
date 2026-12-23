@@ -107,6 +107,7 @@ async fn main() {
         page_images: None,
         page_media: None,
         page_media_choices: Vec::new(),
+        pikpak: None,
         cookie_domains: Vec::new(),
     };
     let id = queue.enqueue(

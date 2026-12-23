@@ -22,7 +22,7 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinError;
 
 use crate::store::{JobFilter, NewJob, Store, StoreError};
-use crate::types::{ErrorCategory, JobPhase, JobState};
+use crate::types::{ErrorCategory, JobPhase, JobState, RetryWait};
 
 /// First id handed out when a persistent insert fails. Far above any SQLite row id the
 /// app will reach, and below 2^53 so the webview's JavaScript numbers keep it exact.
@@ -257,6 +257,11 @@ impl JobSink {
         }
     }
 
+    /// Gives up the queue slot for the rest of the attempt, for work with a limit of its own.
+    pub fn leave_slot(&self) {
+        self.core.release_slot(self.id, self.attempt);
+    }
+
     /// Moves the job forward to `state`: `Probing`, `Ready`, `Downloading` or
     /// `PostProcessing`. States may be skipped, and reporting the current state again does
     /// nothing. Going back is refused and published as [`QueueEvent::TransitionRejected`].
@@ -267,6 +272,11 @@ impl JobSink {
     /// Names extra work within the current lifecycle state, or clears that name.
     pub fn set_phase(&self, phase: Option<JobPhase>) {
         self.core.report_phase(self.id, self.attempt, phase);
+    }
+
+    /// Says that the attempt waits before it tries again by itself, or that it goes on.
+    pub fn set_retry(&self, retry: Option<RetryWait>) {
+        self.core.report_retry(self.id, self.attempt, retry);
     }
 
     /// Replaces the job options used by future retries with values discovered during this
@@ -386,6 +396,8 @@ pub enum QueueEvent {
     Progress { id: JobId, fraction: Option<f64> },
     /// Extra work within the current lifecycle state changed.
     Phase { id: JobId, phase: Option<JobPhase> },
+    /// The running attempt began or ended a wait before it tries again by itself.
+    Retry { id: JobId, retry: Option<RetryWait> },
     /// Metadata discovered while probing changed.
     Details { id: JobId, details: JobDetails },
     /// The current transfer speed and remaining time changed.
@@ -428,6 +440,8 @@ pub struct JobView {
     pub progress: Option<f64>,
     /// Extra work within the current lifecycle state.
     pub phase: Option<JobPhase>,
+    /// Set while the running attempt waits to try again by itself.
+    pub retry: Option<RetryWait>,
     /// Metadata discovered by the latest probe.
     pub details: Option<JobDetails>,
     /// Current download speed in bytes per second.
@@ -479,6 +493,7 @@ struct Job {
     attempt: u32,
     progress: Option<f64>,
     phase: Option<JobPhase>,
+    retry: Option<RetryWait>,
     details: Option<JobDetails>,
     speed_bytes_per_s: Option<f64>,
     eta_s: Option<f64>,
@@ -629,6 +644,7 @@ impl<E: JobExecutor> Queue<E> {
                     attempt,
                     progress: None,
                     phase: None,
+                    retry: None,
                     details,
                     speed_bytes_per_s: None,
                     eta_s: None,
@@ -679,8 +695,27 @@ impl<E: JobExecutor> Queue<E> {
 
     /// Adds a job at the end of the queue, and starts it if a slot is free.
     pub fn enqueue(&self, url: impl Into<String>, options: serde_json::Value) -> JobId {
+        self.enqueue_with_details(url, options, None)
+    }
+
+    /// Like [`Self::enqueue`], for a job whose title and picture are known before it runs,
+    /// so its row shows them while it waits.
+    pub fn enqueue_with_details(
+        &self,
+        url: impl Into<String>,
+        options: serde_json::Value,
+        details: Option<JobDetails>,
+    ) -> JobId {
         let url = url.into();
         let stored_id = self.core.insert_job(&url, &options);
+        if let (Some(id), Some(details)) = (stored_id, &details) {
+            match serde_json::to_value(details) {
+                Ok(details) => self.core.persist("record queue job details", |store| {
+                    store.set_job_details(job_id_i64(id), &details, unix_now())
+                }),
+                Err(error) => eprintln!("could not serialize queue job details: {error}"),
+            }
+        }
         let (id, starts) = {
             let mut guard = self.core.lock();
             let board = &mut *guard;
@@ -705,7 +740,8 @@ impl<E: JobExecutor> Queue<E> {
                     attempt: 1,
                     progress: None,
                     phase: None,
-                    details: None,
+                    retry: None,
+                    details,
                     speed_bytes_per_s: None,
                     eta_s: None,
                     outcome: None,
@@ -905,6 +941,7 @@ impl<E: JobExecutor> Queue<E> {
         job.attempt += 1;
         job.progress = None;
         job.phase = None;
+        job.retry = None;
         job.speed_bytes_per_s = None;
         job.eta_s = None;
         job.outcome = None;
@@ -1048,6 +1085,7 @@ impl<E: JobExecutor> Queue<E> {
                 attempt: job.attempt,
                 progress: job.progress,
                 phase: job.phase,
+                retry: job.retry.clone(),
                 details: job.details.clone(),
                 speed_bytes_per_s: job.speed_bytes_per_s,
                 eta_s: job.eta_s,
@@ -1336,6 +1374,18 @@ impl Core {
         }
     }
 
+    fn report_retry(&self, id: JobId, attempt: u32, retry: Option<RetryWait>) {
+        let mut board = self.lock();
+        if let Some(job) = board.jobs.get_mut(&id)
+            && job.attempt == attempt
+            && job.running.is_some()
+            && job.retry != retry
+        {
+            job.retry.clone_from(&retry);
+            self.emit(QueueEvent::Retry { id, retry });
+        }
+    }
+
     fn report_options(&self, id: JobId, attempt: u32, options: serde_json::Value) {
         let persisted = {
             let mut board = self.lock();
@@ -1498,6 +1548,7 @@ fn finish(
             job.speed_bytes_per_s = None;
             job.eta_s = None;
             job.phase = None;
+            job.retry = None;
             let from = job.state;
             job.state = to;
             core.emit(QueueEvent::StateChanged { id, from, to });

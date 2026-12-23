@@ -1,6 +1,6 @@
 [package]
 name = "vidsdownloader"
-version = "0.1.23"
+version = "0.1.24"
 description = "vidsdownloader desktop app (Tauri shell)"
 edition = "2024"
 
@@ -48,6 +48,7 @@ windows = { version = "0.62.2", features = [
     "UI_Notifications",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Registry",
     "Win32_UI_Shell",

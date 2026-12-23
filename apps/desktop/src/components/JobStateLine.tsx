@@ -1,4 +1,5 @@
 import { AlertTriangle, Check, ListPlus } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { JobRow } from "../ipc/contract";
 import { useT } from "../i18n/I18nContext";
 import { formatClockDuration, formatSpeed } from "../lib/format";
@@ -38,6 +39,10 @@ export function JobStateLine({ job, showPath = true }: { job: JobRow; showPath?:
         <span>{t.queue.skipped(skipReasonText(job.skipped, t))}</span>
       </div>
     );
+  }
+
+  if (job.retry && (job.state === "Downloading" || job.state === "Probing")) {
+    return <RetryLine progress={job.progress} count={job.retry.count} resumeAt={job.retry.resumeAt} />;
   }
 
   switch (job.state) {
@@ -133,4 +138,35 @@ export function JobStateLine({ job, showPath = true }: { job: JobRow; showPath?:
     default:
       return null;
   }
+}
+
+/** Waiting to try again by itself: the bar stands where it stopped, the seconds count down. */
+function RetryLine({ progress, count, resumeAt }: { progress: number | null; count: number; resumeAt: number }) {
+  const t = useT();
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [resumeAt]);
+
+  const percent = progress == null ? 0 : Math.round(progress * 100);
+  return (
+    <div className={styles.prog}>
+      <div
+        className={`${styles.bar} ${styles.waiting}`}
+        role="progressbar"
+        aria-label={t.queue.downloading}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent}
+      >
+        <span style={{ width: `${percent}%` }} />
+      </div>
+      <div className={styles.pstat}>
+        <span>{t.pikpak.retryWait(count, Math.max(0, Math.ceil(resumeAt - now / 1000)))}</span>
+      </div>
+    </div>
+  );
 }

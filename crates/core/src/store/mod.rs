@@ -30,6 +30,7 @@ mod saved_pages;
 mod settings;
 mod site_profiles;
 mod sources;
+mod transfer_log;
 
 use std::path::Path;
 use std::time::Duration;
@@ -45,6 +46,7 @@ pub use saved_history::{HistoryOnErase, SavedHistoryItem};
 pub use saved_pages::{MAX_SAVED_NAME_CHARS, MAX_SAVED_URL_CHARS, SavedPage};
 pub use site_profiles::SiteProfile;
 pub use sources::{NewSource, Source, SourceKind};
+pub use transfer_log::{TransferEvent, TransferLogEntry};
 
 /// A SQLite-backed store for jobs, the library, sources, rules, site profiles and
 /// settings.

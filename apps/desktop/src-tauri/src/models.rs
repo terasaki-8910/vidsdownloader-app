@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use vids_core::executor::PageMediaChoice;
 use vids_core::queue::{AlreadySaved, JobView};
 use vids_core::store::LibraryItem;
-use vids_core::types::{ErrorCategory, JobPhase, JobState};
+use vids_core::types::{ErrorCategory, JobPhase, JobState, RetryWait};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -110,6 +110,47 @@ pub struct Settings {
     /// finished rows first.
     #[serde(default)]
     pub downloads_order: DownloadsOrder,
+    /// How files of PikPak shares are downloaded (Settings > PikPak).
+    #[serde(default)]
+    pub pikpak: PikPakSettings,
+}
+
+/// Bounds of the PikPak download settings, and the most connections all PikPak downloads
+/// open together whatever the two numbers multiply to.
+pub const MAX_PIKPAK_FILES: u32 = 5;
+pub const MAX_PIKPAK_CONNECTIONS: u32 = 8;
+
+/// Speed settings of PikPak downloads. The starting values are the user's (2026-12-23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PikPakSettings {
+    /// Files downloaded at the same time, 1..=5.
+    pub parallel_files: u32,
+    /// Connections per file, 1..=8.
+    pub connections_per_file: u32,
+    /// Move the copy a download needed in the user's own PikPak drive to its trash once the
+    /// file is saved here. Off: the user's drive is never changed beyond adding the copies.
+    pub remove_copies: bool,
+}
+
+impl Default for PikPakSettings {
+    fn default() -> Self {
+        Self {
+            parallel_files: 2,
+            connections_per_file: 2,
+            remove_copies: false,
+        }
+    }
+}
+
+impl PikPakSettings {
+    fn clamped(self) -> Self {
+        Self {
+            parallel_files: self.parallel_files.clamp(1, MAX_PIKPAK_FILES),
+            connections_per_file: self.connections_per_file.clamp(1, MAX_PIKPAK_CONNECTIONS),
+            ..self
+        }
+    }
 }
 
 /// The order Downloads shows its rows in. The queue itself always stays in the order the rows
@@ -193,6 +234,7 @@ impl Settings {
             notify: NotifySettings::default(),
             skipped_update_version: None,
             downloads_order: DownloadsOrder::Added,
+            pikpak: PikPakSettings::default(),
         }
     }
 
@@ -201,6 +243,7 @@ impl Settings {
             return Err("downloadDir must be an absolute path".to_owned());
         }
         self.concurrency = self.concurrency.clamp(1, MAX_CONCURRENCY);
+        self.pikpak = self.pikpak.clamped();
         // A bad recent list is repaired, never a reason to reject (and so reset) the
         // user's other settings.
         let mut kept: Vec<String> = Vec::new();
@@ -256,6 +299,8 @@ pub struct JobRow {
     pub attempt: u32,
     pub progress: Option<f64>,
     pub phase: Option<JobPhase>,
+    /// Set while the download waits to try again by itself.
+    pub retry: Option<RetryWait>,
     pub speed_bytes_per_s: Option<f64>,
     pub eta_s: Option<f64>,
     pub error: Option<JobError>,
@@ -286,6 +331,7 @@ impl JobRow {
             attempt: value.attempt,
             progress: value.progress,
             phase: value.phase,
+            retry: value.retry,
             speed_bytes_per_s: value.speed_bytes_per_s,
             eta_s: value.eta_s,
             error: value.error.map(|error| JobError {
@@ -432,6 +478,7 @@ mod tests {
             attempt: 2,
             progress: Some(0.75),
             phase: Some(JobPhase::PageSearch),
+            retry: None,
             details: Some(CoreJobDetails {
                 title: Some("Title".to_owned()),
                 uploader: Some("Uploader".to_owned()),
@@ -505,6 +552,7 @@ mod tests {
             attempt: 1,
             progress: None,
             phase: None,
+            retry: None,
             details: None,
             speed_bytes_per_s: None,
             eta_s: None,

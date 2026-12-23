@@ -1,19 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import type { CollectMethodRef, Commands, JobRow, Preset } from "../ipc/contract";
 import { ipc } from "../ipc";
+import { isPikPakShareUrl } from "../lib/pikpak";
+import { localTzOffsetSeconds } from "../lib/time";
+import { usePikPak } from "./PikPakContext";
 
 /** enqueue_page_images' arguments without the UTC offset, which this context adds. */
 export type PageImagesRequest = Omit<Commands["enqueue_page_images"]["args"], "tzOffsetSeconds">;
 /** enqueue_page_media's arguments without the UTC offset, which this context adds. */
 export type PageMediaRequest = Omit<Commands["enqueue_page_media"]["args"], "tzOffsetSeconds">;
-
-/**
- * The local UTC offset in seconds. The Rust side uses it to date output file names in the
- * user's local time; the webview knows it reliably on every OS.
- */
-function localTzOffsetSeconds(): number {
-  return -new Date().getTimezoneOffset() * 60;
-}
 
 interface JobsContextValue {
   jobs: JobRow[];
@@ -24,6 +19,10 @@ interface JobsContextValue {
    * before the webview started, e.g. restored from a previous run).
    */
   presetFor: (id: number) => Preset | undefined;
+  /**
+   * Queues the URLs and resolves to the job ids. PikPak share links are not queued: they open
+   * the share picker, where the files are chosen (so only call this for a click of the user's).
+   */
   enqueue: (urls: string[], preset: Preset, method?: CollectMethodRef) => Promise<number[]>;
   /** Queues one job that saves the chosen images of a page directly; resolves to its id. */
   enqueuePageImages: (page: PageImagesRequest) => Promise<number>;
@@ -41,6 +40,7 @@ const JobsContext = createContext<JobsContextValue | null>(null);
 export function JobsProvider({ children }: { children: ReactNode }) {
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [presetByJobId, setPresetByJobId] = useState<Record<number, Preset>>({});
+  const { openShare } = usePikPak();
 
   useEffect(() => {
     // Rows that arrive as events before the snapshot are newer than it, so the
@@ -128,7 +128,12 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     [presetByJobId],
   );
 
-  const enqueue = useCallback(async (urls: string[], preset: Preset, method?: CollectMethodRef) => {
+  const enqueue = useCallback(async (requested: string[], preset: Preset, method?: CollectMethodRef) => {
+    const urls = requested.filter((url) => !isPikPakShareUrl(url));
+    if (urls.length < requested.length) {
+      for (const url of requested.filter(isPikPakShareUrl)) openShare(url);
+      if (urls.length === 0) return [];
+    }
     // Computed here, once, for every caller (the URL bar and the clipboard
     // banner both go through this method).
     const tzOffsetSeconds = localTzOffsetSeconds();
@@ -139,7 +144,7 @@ export function JobsProvider({ children }: { children: ReactNode }) {
       return next;
     });
     return ids;
-  }, []);
+  }, [openShare]);
 
   const enqueuePageImages = useCallback(
     (page: PageImagesRequest) => ipc.call("enqueue_page_images", { ...page, tzOffsetSeconds: localTzOffsetSeconds() }),

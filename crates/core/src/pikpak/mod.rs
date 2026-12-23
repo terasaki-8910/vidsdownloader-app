@@ -1,0 +1,221 @@
+//! PikPak share links: listing a share, getting download links for its files, and running a
+//! chosen file's download.
+//!
+//! The one site with code of its own in the app (SPEC.md, Decisions 2026-12-23): yt-dlp has no
+//! extractor for PikPak shares, and a share is a folder tree to choose from, not a video page.
+//! Everything PikPak-specific stays in this module; the resumable HTTP download it uses
+//! (`crate::transfer`) knows nothing about PikPak.
+//!
+//! The types here are the contract between the parts built in parallel; change them only
+//! together with every part that uses them.
+
+mod api;
+#[cfg(test)]
+mod api_tests;
+mod gate;
+mod gcid;
+mod job;
+mod kind;
+mod listing;
+mod share_url;
+mod sign;
+mod target;
+
+use std::fmt;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub use api::{DownloadLink, Endpoints, PikPakClient, Session, SessionStore, ShareAccess};
+pub use job::{Downloader, Limits, LinkSource};
+pub use kind::file_kind;
+pub use listing::{FolderEntry, FolderPage, ShareFolder, TreeBatch, list_tree};
+pub use share_url::parse_share_url;
+pub use sign::{WEB_LOGIN_KEY, new_device_id};
+pub use target::discard_partial;
+
+use crate::types::ErrorCategory;
+
+/// The site name shown in Downloads and stored in the library.
+pub const SITE_NAME: &str = "PikPak";
+
+/// What a file is, from its MIME type and extension; the picker filters by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileKind {
+    Video,
+    Image,
+    Audio,
+    Archive,
+    Other,
+}
+
+/// A share link: `https://mypikpak.com/s/<share_id>[/<folder or file id>...]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareRef {
+    pub share_id: String,
+    /// Every other id-like part of the URL (path segments after the share id, then query
+    /// values), in order. One of them may name the folder or the file the page was showing.
+    pub hints: Vec<String>,
+}
+
+/// One file of a share, as listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareFile {
+    pub id: String,
+    pub name: String,
+    /// Names of the folders above the file, from the share's root.
+    pub folder: Vec<String>,
+    /// Ids of the same folders, in the same order.
+    pub folder_ids: Vec<String>,
+    /// Bytes; 0 when PikPak does not say.
+    pub size: u64,
+    pub kind: FileKind,
+    /// PikPak's content hash (GCID, 40 hex digits), when the listing has one.
+    pub hash: Option<String>,
+    pub thumbnail_url: Option<String>,
+    /// Whole seconds.
+    pub duration_s: Option<u64>,
+}
+
+/// The file one queued job downloads. Stored in the job's options, so a retry or a restart
+/// needs no new listing. Holds no token and no signed URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PikPakItem {
+    pub share_id: String,
+    pub file_id: String,
+    /// The file's own name in the share, extension included.
+    pub name: String,
+    /// Folder names below the download folder the file is saved in, as PikPak spells them.
+    pub folder: Vec<String>,
+    /// Ids of the share's folders above the file.
+    pub folder_ids: Vec<String>,
+    pub size: u64,
+    pub hash: Option<String>,
+    pub kind: FileKind,
+    pub thumbnail_url: Option<String>,
+    /// Whole seconds.
+    pub duration_s: Option<u64>,
+    /// The share's own password, for shares that have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_code: Option<String>,
+    /// The copy of this file the app saved to the user's own drive to download it from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_file_id: Option<String>,
+    /// Where the file is saved, once decided: a retry continues the same partial file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<PathBuf>,
+}
+
+impl fmt::Debug for PikPakItem {
+    /// Without the share's password.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PikPakItem")
+            .field("share_id", &self.share_id)
+            .field("file_id", &self.file_id)
+            .field("name", &self.name)
+            .field("folder", &self.folder)
+            .field("size", &self.size)
+            .field("own_file_id", &self.own_file_id)
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PikPakItem {
+    /// The title Downloads and the library show: a media file's name without its extension.
+    pub fn title(&self) -> String {
+        let media = matches!(
+            self.kind,
+            FileKind::Video | FileKind::Image | FileKind::Audio
+        );
+        match self.name.rsplit_once('.') {
+            Some((stem, _)) if media && !stem.is_empty() => stem.to_owned(),
+            _ => self.name.clone(),
+        }
+    }
+}
+
+/// Why a PikPak request could not give what was asked.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PikPakError {
+    #[error("this is not a PikPak share link")]
+    NotAShareLink,
+    #[error("PikPak could not be reached: {0}")]
+    Network(String),
+    #[error("PikPak answered HTTP {status}")]
+    Http {
+        status: u16,
+        retry_after_s: Option<u64>,
+    },
+    /// An API error this module has no name for.
+    #[error("PikPak refused the request ({code} {error}): {message}")]
+    Api {
+        code: i64,
+        error: String,
+        message: String,
+    },
+    /// The share is gone, expired or blocked; `status` is PikPak's own word.
+    #[error("the share is not available ({status}): {message}")]
+    ShareUnavailable { status: String, message: String },
+    #[error("the share needs a password")]
+    PassCodeRequired,
+    #[error("the share's password is wrong")]
+    PassCodeWrong,
+    #[error("the file is no longer in the share")]
+    FileGone,
+    /// Without a login PikPak offers no complete file: nothing, or a shortened preview.
+    #[error("log in to PikPak to download the complete file")]
+    LoginRequired { preview_bytes: Option<u64> },
+    #[error("the PikPak login has expired; log in again")]
+    LoginExpired,
+    #[error("PikPak asks for a human check; log in again in the app's browser")]
+    HumanCheck,
+    #[error("the PikPak drive has no room for a copy of the file")]
+    DriveFull,
+    #[error("PikPak's daily limit for this account is reached: {0}")]
+    DailyLimit(String),
+    #[error("PikPak sent an answer that could not be read: {0}")]
+    BadAnswer(String),
+    #[error("canceled")]
+    Canceled,
+}
+
+impl PikPakError {
+    /// Whether trying the same request again later cannot help: the user has to act, or the
+    /// file is gone. Everything else is worth another try.
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            Self::Network(_) | Self::Http { .. } | Self::Api { .. } | Self::BadAnswer(_) => false,
+            Self::NotAShareLink
+            | Self::ShareUnavailable { .. }
+            | Self::PassCodeRequired
+            | Self::PassCodeWrong
+            | Self::FileGone
+            | Self::LoginRequired { .. }
+            | Self::LoginExpired
+            | Self::HumanCheck
+            | Self::DriveFull
+            | Self::DailyLimit(_)
+            | Self::Canceled => true,
+        }
+    }
+
+    /// The category a failed row shows.
+    pub fn category(&self) -> ErrorCategory {
+        match self {
+            Self::NotAShareLink => ErrorCategory::UnsupportedUrl,
+            Self::Network(_) | Self::Http { .. } => ErrorCategory::Network,
+            Self::ShareUnavailable { .. }
+            | Self::PassCodeRequired
+            | Self::PassCodeWrong
+            | Self::FileGone => ErrorCategory::Unavailable,
+            Self::LoginRequired { .. } | Self::LoginExpired | Self::HumanCheck => {
+                ErrorCategory::LoginRequired
+            }
+            Self::DailyLimit(_) => ErrorCategory::RateLimited,
+            Self::DriveFull => ErrorCategory::DriveFull,
+            Self::Api { .. } | Self::BadAnswer(_) | Self::Canceled => ErrorCategory::Unknown,
+        }
+    }
+}

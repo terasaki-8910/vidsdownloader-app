@@ -159,7 +159,7 @@ fn version_one_database_gains_queue_persistence_columns() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
 }
 
@@ -242,7 +242,7 @@ fn version_two_database_gains_the_already_saved_column() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
 }
 
@@ -294,7 +294,7 @@ fn version_three_database_gains_the_source_result_column() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
 }
 
@@ -347,7 +347,7 @@ fn version_five_methods_gain_empty_options_and_no_last_use() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
 }
 
@@ -394,7 +394,7 @@ fn version_six_database_gains_saved_pages() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
     let sql: String = conn
         .query_row(
@@ -470,7 +470,7 @@ fn version_seven_database_seeds_the_saved_history_from_the_library() {
         9,
         "the library is left as it was"
     );
-    assert_eq!(count("PRAGMA user_version"), 8);
+    assert_eq!(count("PRAGMA user_version"), 9);
 
     // The seed runs once: a later reopen does not bring back what a cleanup removed from
     // the library, nor change the history.
@@ -496,11 +496,11 @@ fn a_database_from_a_newer_build_is_refused() {
         let store = Store::open(&path).expect("a new database is created at the latest version");
         drop(store);
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.pragma_update(None, "user_version", 9).unwrap();
+        conn.pragma_update(None, "user_version", 10).unwrap();
     }
 
     match Store::open(&path) {
-        Err(vids_core::store::StoreError::UnsupportedSchemaVersion(9)) => {}
+        Err(vids_core::store::StoreError::UnsupportedSchemaVersion(10)) => {}
         other => panic!(
             "expected the newer database to be refused, got {:?}",
             other.err()

@@ -173,6 +173,17 @@ const SCHEMA_V8: &str = "
     WHERE newest = 1;
 ";
 
+/// Schema version 9: the download record of jobs the app downloads itself (PikPak), one JSON
+/// line per event. Deleting a job deletes its record.
+const SCHEMA_V9: &str = "
+    CREATE TABLE transfer_log (
+        id INTEGER PRIMARY KEY,
+        job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        entry_json TEXT NOT NULL
+    );
+    CREATE INDEX transfer_log_by_job ON transfer_log(job_id, id);
+";
+
 /// Every schema version in order, paired with the SQL that creates it from the
 /// previous one. Add a new `(version, sql)` entry here for the next migration;
 /// never change an entry that has already shipped.
@@ -185,6 +196,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (6, SCHEMA_V6),
     (7, SCHEMA_V7),
     (8, SCHEMA_V8),
+    (9, SCHEMA_V9),
 ];
 
 /// Apply any migrations this connection is missing, each inside its own

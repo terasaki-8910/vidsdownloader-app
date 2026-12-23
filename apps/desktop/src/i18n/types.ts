@@ -1,4 +1,4 @@
-import type { ErrorCategory, Preset, ToolId } from "../ipc/contract";
+import type { ErrorCategory, PikPakFileKind, Preset, ToolId, TransferLogEntry } from "../ipc/contract";
 
 /** What the "move the file to the Recycle Bin / Trash" action says. */
 export interface TrashWords {
@@ -642,5 +642,87 @@ export interface Translations {
     /** Label of a site's switch. */
     siteSwitch: (name: string) => string;
     note: string;
+  };
+
+  /** PikPak shares: the file picker, its settings, the waiting row and the download record. */
+  pikpak: {
+    /** The picker's title when the share has no name, and the Settings section's name. */
+    defaultName: string;
+    section: string;
+    /** The browser toolbar's button on a share page. */
+    openFromShare: string;
+    videos: string;
+    images: string;
+    others: string;
+    all: string;
+    /** The header's line; kinds with no files are left out. */
+    videoCount: (count: number) => string;
+    imageCount: (count: number) => string;
+    otherCount: (count: number) => string;
+    listing: (done: number, found: number) => string;
+    search: string;
+    kindFilter: string;
+    viewSwitch: string;
+    viewPictures: string;
+    viewList: string;
+    focusedFolder: string;
+    showWholeShare: string;
+    groupMeta: (count: number, size: string) => string;
+    /** Accessible name of a folder's checkbox. */
+    selectFolder: (path: string) => string;
+    kindName: Record<PikPakFileKind, string>;
+    saved: string;
+    enlarge: string;
+    enlargeName: (name: string) => string;
+    previous: string;
+    next: string;
+    selectFile: string;
+    /** `size` is null while nothing is selected. */
+    selected: (count: number, size: string | null) => string;
+    selectedHidden: (count: number) => string;
+    destination: string;
+    change: string;
+    selectAll: string;
+    download: (count: number) => string;
+    queueFailed: (message: string) => string;
+    loading: string;
+    passCodeLabel: string;
+    passCodeOpen: string;
+    passCodeWrong: string;
+    unavailableTitle: string;
+    unavailableBody: string;
+    networkTitle: string;
+    otherTitle: string;
+    tryAgain: string;
+    partial: string;
+    emptyShare: string;
+    noMatch: string;
+    clearFilter: string;
+    loginNotice: string;
+    loginButton: string;
+    loginMissing: string;
+    /** A download waiting to try again by itself; 0 seconds reads "any moment now". */
+    retryWait: (count: number, seconds: number) => string;
+    record: {
+      title: string;
+      time: string;
+      event: string;
+      saved: string;
+      speed: string;
+      /** The line over the table; `speed` is null before anything was received. */
+      summary: (retries: number, linkRefreshes: number, speed: string | null) => string;
+      kinds: Record<TransferLogEntry["kind"], string>;
+      copy: string;
+    };
+    settings: {
+      parallelFiles: string;
+      connectionsPerFile: string;
+      connectionsNote: (total: number) => string;
+      removeCopies: string;
+      removeCopiesNote: string;
+      account: string;
+      signedIn: string;
+      signedOut: string;
+    };
   };
 }

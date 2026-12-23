@@ -28,6 +28,8 @@ export type ErrorCategory =
   | "ExtractorBroken"
   | "Network"
   | "Postprocess"
+  | "DriveFull"
+  | "DiskFull"
   | "Unknown";
 
 /** What the probe found about a video; absent until probing has finished. */
@@ -52,6 +54,12 @@ export interface JobRow {
   progress: number | null;
   /** Extra work within the current lifecycle state. */
   phase: "pageSearch" | null;
+  /**
+   * Set while the download waits to try again by itself (PikPak): failures in a row so far,
+   * the Unix second of the next try, and what went wrong (English, no URLs). The state stays
+   * "Downloading" (or "Probing" when no link could be had) meanwhile; null once it goes on.
+   */
+  retry: { count: number; resumeAt: number; reason: string } | null;
   speedBytesPerS: number | null;
   etaS: number | null;
   error: { category: ErrorCategory; message: string } | null;
@@ -182,6 +190,96 @@ export interface Settings {
    * waiting ones. Only the list on screen changes; the queue keeps its order.
    */
   downloadsOrder: DownloadsOrder;
+  /** How files of PikPak shares are downloaded (Settings > PikPak). */
+  pikpak: PikPakSettings;
+}
+
+/** Speed settings of PikPak downloads; the Rust side clamps them to the ranges given here. */
+export interface PikPakSettings {
+  /** Files downloaded at the same time, 1..=5 (starts at 2). */
+  parallelFiles: number;
+  /** Connections per file, 1..=8 (starts at 2). All PikPak downloads together open at most 16. */
+  connectionsPerFile: number;
+  /**
+   * Move the copy a download needed in the user's own PikPak drive to its trash once the file
+   * is saved here. Off by default.
+   */
+  removeCopies: boolean;
+}
+
+export type PikPakFileKind = "video" | "image" | "audio" | "archive" | "other";
+
+/** One file of a PikPak share. */
+export interface PikPakFile {
+  id: string;
+  name: string;
+  /** Names of the folders above the file, from the share's root; empty at the root. */
+  folder: string[];
+  /** Ids of the same folders, in the same order. */
+  folderIds: string[];
+  /** Bytes; 0 when unknown. */
+  size: number;
+  kind: PikPakFileKind;
+  /** PikPak's own preview picture (https), or null. */
+  thumbnailUrl: string | null;
+  durationS: number | null;
+  /** The app has saved this file before. */
+  saved: boolean;
+}
+
+/**
+ * Why a share could not be opened, or its listing stopped. "passCodeRequired" and
+ * "passCodeWrong" ask for the share's password; `message` is English, for the details.
+ */
+export interface PikPakProblem {
+  kind: "notAShare" | "unavailable" | "passCodeRequired" | "passCodeWrong" | "network" | "other";
+  message: string;
+}
+
+export interface PikPakListing {
+  /** Names this listing in pikpak_close, pikpak_enqueue and the "pikpak-listing" events. */
+  token: string;
+  /** The share's own name, or null when PikPak gives none. */
+  title: string | null;
+  /** "listing" until every folder was read; "stopped" after pikpak_close. */
+  status: "listing" | "done" | "stopped" | "failed";
+  /** Folders read, and folders known so far (the root counts). */
+  foldersDone: number;
+  foldersFound: number;
+  /** Set with "failed"; the files listed before it stay usable. */
+  problem: PikPakProblem | null;
+  /**
+   * The file or folder id the opened URL pointed at (the page shown in the in-app browser),
+   * once the listing has met it: a file to preselect, or a folder to show alone.
+   */
+  focusFileId: string | null;
+  focusFolderId: string | null;
+  /**
+   * Folders below the download folder in which the share's own tree is saved: "PikPak", and
+   * the share's name unless the share is a single folder or file. Settled with the first page.
+   */
+  saveFolder: string[];
+}
+
+export interface PikPakAccount {
+  signedIn: boolean;
+}
+
+/** One line of a job's download record. */
+export interface TransferLogEntry {
+  /** Unix seconds. */
+  at: number;
+  kind: "started" | "linkRefreshed" | "error" | "retry" | "restarted" | "verified" | "finished" | "stopped";
+  httpStatus: number | null;
+  /** English, without URLs or tokens; empty when the kind says it all. */
+  message: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  /** Tries again and links fetched again since the attempt started, up to this line. */
+  retries: number;
+  linkRefreshes: number;
+  /** Mean speed since the attempt started, or null when nothing was received yet. */
+  bytesPerS: number | null;
 }
 
 export type LoginMethod =
@@ -591,6 +689,29 @@ export interface Commands {
     };
     result: number[];
   };
+  /** Whether the app holds a PikPak login (read from the in-app browser by login_finish). */
+  pikpak_account: { args: Record<string, never>; result: PikPakAccount };
+  /** Forgets the app's PikPak login. Emits "pikpak-account". */
+  pikpak_sign_out: { args: Record<string, never>; result: null };
+  /**
+   * Opens a PikPak share link and starts reading its whole folder tree; the files arrive as
+   * "pikpak-listing" events, which can start before this resolves. Never rejects for a share
+   * that cannot be opened: the listing comes back "failed" with its problem.
+   */
+  pikpak_open: { args: { url: string; passCode: string | null }; result: PikPakListing };
+  /** Stops a listing that is still going on and drops it; an unknown token is not an error. */
+  pikpak_close: { args: { token: string }; result: null };
+  /**
+   * Queues one job per chosen file, in the listing's order, saved as
+   * "<download folder>/<saveFolder>/<folders>/<file name>". Returns the job ids. Rejects an
+   * empty choice and a token whose listing was dropped. The listing stays open.
+   */
+  pikpak_enqueue: {
+    args: { token: string; fileIds: string[]; tzOffsetSeconds: number };
+    result: number[];
+  };
+  /** The download record of a job, oldest first; empty for jobs that keep none (yt-dlp's). */
+  job_transfer_log: { args: { id: number }; result: TransferLogEntry[] };
   cancel_job: { args: { id: number }; result: null };
   retry_job: { args: { id: number }; result: null };
   /** Selects one persisted page-video choice and retries the failed job. */
@@ -866,6 +987,10 @@ export interface Events {
   "flow-listed": { index: number; listing: FlowListing; entries: FlowEntry[] | null };
   /** The site list changed (sites, accounts or their login status). */
   "sites-updated": Site[];
+  /** Progress of a share's listing, with the files found since the last event. */
+  "pikpak-listing": PikPakListing & { files: PikPakFile[] };
+  /** The app got or lost its PikPak login. */
+  "pikpak-account": PikPakAccount;
   /** A job was added or changed; the payload is the whole row. */
   "job-updated": JobRow;
   /** A job left the queue (its saved item's records were erased). */

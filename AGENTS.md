@@ -44,7 +44,7 @@ React + Vite + TypeScript for the app UI, pnpm, SQLite. Before Tauri work read
   modified.
 - No DRM circumvention and nothing that defeats paywalls or access controls.
 - No site-specific code compiled into the app; site knowledge lives in yt-dlp and in
-  user-editable rules.
+  user-editable rules. One exception: PikPak shares (SPEC Decisions 2026-12-23).
 
 ## Language
 Code, comments, docs and commit messages in English. UI copy in Japanese and English

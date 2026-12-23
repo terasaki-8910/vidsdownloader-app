@@ -26,7 +26,9 @@
 // failed, 27 done, 4 downloading, 46 queued), to try the list menu, the sort order and bulk removal.
 // This is not app routing -- real navigation is plain React state. Collect-method screenshots use
 // #view=methods, #mockCollectMethods=empty, #methodsMenu=<kind>-<id>, and
-// #methodsDialog=<kind>-<id>. Read once on mount.
+// #methodsDialog=<kind>-<id>. #pikpak=open|password|unavailable|network|partial|empty|huge opens
+// the PikPak share picker, #pikpakAccount=in starts logged in to PikPak and #pikpakRetry=1 adds
+// a download waiting to retry (#settings=pikpak shows its settings). Read once on mount.
 import type { Language, Theme } from "../ipc/contract";
 
 export interface DebugHashState {
@@ -34,7 +36,7 @@ export interface DebugHashState {
   theme?: Theme;
   language?: Language;
   /** Opens the settings view on this section (the same as #view=settings plus the section). */
-  settingsSection?: "general" | "sites" | "adblock" | "tools" | "updates";
+  settingsSection?: "general" | "sites" | "pikpak" | "adblock" | "tools" | "updates";
   openSheet?: boolean;
   /** Selects a specific queue row (by id) for the detail panel/sheet, instead
    *  of the default "first row". Verification-only, e.g. to check the detail
@@ -119,7 +121,21 @@ export interface DebugHashState {
    * queue, and every value with all tools installed (no tools notice behind the dialog).
    */
   mockUpdate?: MockUpdate;
+  /**
+   * Opens the share picker at start on the mock's sample share: "open" as it is, "password"
+   * asks for the share's password (1234), "unavailable" cannot be opened, "network" fails once,
+   * "partial" stops with half the folders read, "empty" has no files, "huge" has 3,000.
+   */
+  pikpak?: MockPikPak;
+  /** Mock backend only: the app already has a PikPak login. */
+  pikpakAccountIn?: boolean;
+  /** Mock backend only: a PikPak download waiting to try again, with its record (job 17). */
+  pikpakRetry?: boolean;
 }
+
+export type MockPikPak = "open" | "password" | "unavailable" | "network" | "partial" | "empty" | "huge";
+
+export const MOCK_PIKPAKS: MockPikPak[] = ["open", "password", "unavailable", "network", "partial", "empty", "huge"];
 
 export type MockUpdate =
   | "latest"
@@ -169,6 +185,7 @@ export function readDebugHash(): DebugHashState {
   if (
     settingsSection === "general" ||
     settingsSection === "sites" ||
+    settingsSection === "pikpak" ||
     settingsSection === "adblock" ||
     settingsSection === "tools" ||
     settingsSection === "updates"
@@ -233,6 +250,11 @@ export function readDebugHash(): DebugHashState {
   if (mockSources === "empty" || mockSources === "long") state.mockSources = mockSources;
   const mockUpdate = params.get("mockUpdate");
   if (mockUpdate && (MOCK_UPDATES as string[]).includes(mockUpdate)) state.mockUpdate = mockUpdate as MockUpdate;
+
+  const pikpak = params.get("pikpak");
+  if (pikpak && (MOCK_PIKPAKS as string[]).includes(pikpak)) state.pikpak = pikpak as MockPikPak;
+  if (params.get("pikpakAccount") === "in") state.pikpakAccountIn = true;
+  if (params.get("pikpakRetry") === "1") state.pikpakRetry = true;
 
   return state;
 }

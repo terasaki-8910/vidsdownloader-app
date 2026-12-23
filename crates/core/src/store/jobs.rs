@@ -187,6 +187,8 @@ fn error_category_str(category: ErrorCategory) -> &'static str {
         ErrorCategory::ExtractorBroken => "extractor_broken",
         ErrorCategory::Network => "network",
         ErrorCategory::Postprocess => "postprocess",
+        ErrorCategory::DriveFull => "drive_full",
+        ErrorCategory::DiskFull => "disk_full",
         ErrorCategory::Unknown => "unknown",
     }
 }
@@ -206,6 +208,8 @@ fn parse_error_category(value: &str) -> Result<ErrorCategory, StoreError> {
         "extractor_broken" => Ok(ErrorCategory::ExtractorBroken),
         "network" => Ok(ErrorCategory::Network),
         "postprocess" => Ok(ErrorCategory::Postprocess),
+        "drive_full" => Ok(ErrorCategory::DriveFull),
+        "disk_full" => Ok(ErrorCategory::DiskFull),
         "unknown" => Ok(ErrorCategory::Unknown),
         other => Err(StoreError::InvalidEnumValue {
             type_name: "ErrorCategory",
