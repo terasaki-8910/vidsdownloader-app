@@ -78,6 +78,19 @@ pub struct ShareFile {
     pub duration_s: Option<u64>,
 }
 
+/// What happens to the copy the app made in the user's own drive once the file is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OwnCopies {
+    /// The user's drive is never changed beyond adding the copies.
+    #[default]
+    Keep,
+    /// Recoverable, but files in the trash still use the drive's space.
+    Trash,
+    /// Gone for good, which makes room for the next copy.
+    Delete,
+}
+
 /// The file one queued job downloads. Stored in the job's options, so a retry or a restart
 /// needs no new listing. Holds no token and no signed URL.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +115,14 @@ pub struct PikPakItem {
     /// The copy of this file the app saved to the user's own drive to download it from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_file_id: Option<String>,
+    /// When the app asked for that copy, in Unix seconds: only a file made since then is the
+    /// app's to delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_copied_at: Option<i64>,
+    /// The share's own link was found to end before the end of the file, as it does for
+    /// viewers of most shared videos: from then on only a copy is asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_is_short: bool,
     /// Where the file is saved, once decided: a retry continues the same partial file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<PathBuf>,
@@ -117,6 +138,7 @@ impl fmt::Debug for PikPakItem {
             .field("folder", &self.folder)
             .field("size", &self.size)
             .field("own_file_id", &self.own_file_id)
+            .field("share_is_short", &self.share_is_short)
             .field("target", &self.target)
             .finish_non_exhaustive()
     }

@@ -1,4 +1,4 @@
-import type { ErrorCategory, PikPakFileKind, Preset, ToolId, TransferLogEntry } from "../ipc/contract";
+import type { ErrorCategory, PikPakFileKind, PikPakOwnCopies, Preset, ToolId, TransferLogEntry } from "../ipc/contract";
 
 /** What the "move the file to the Recycle Bin / Trash" action says. */
 export interface TrashWords {
@@ -682,7 +682,9 @@ export interface Translations {
     selectedHidden: (count: number) => string;
     destination: string;
     change: string;
+    /** The row above the files: `selectAll` for one group, `selectAllFolders` for several. */
     selectAll: string;
+    selectAllFolders: string;
     download: (count: number) => string;
     queueFailed: (message: string) => string;
     loading: string;
@@ -703,6 +705,12 @@ export interface Translations {
     loginMissing: string;
     /** A download waiting to try again by itself; 0 seconds reads "any moment now". */
     retryWait: (count: number, seconds: number) => string;
+    /** The wait is over; it goes on when a running file leaves its place. Ends in the separator. */
+    retryTurn: (count: number) => string;
+    /** The reason after either line when the server gave no status. */
+    retryNetwork: string;
+    retryDriveFull: string;
+    retryError: string;
     record: {
       title: string;
       time: string;
@@ -718,8 +726,9 @@ export interface Translations {
       parallelFiles: string;
       connectionsPerFile: string;
       connectionsNote: (total: number) => string;
-      removeCopies: string;
-      removeCopiesNote: string;
+      ownCopies: string;
+      ownCopiesOptions: Record<PikPakOwnCopies, string>;
+      ownCopiesNote: string;
       account: string;
       signedIn: string;
       signedOut: string;

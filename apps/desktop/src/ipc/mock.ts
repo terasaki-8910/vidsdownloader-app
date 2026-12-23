@@ -140,7 +140,7 @@ let settings: Settings = {
   notify: { enabled: true, done: true, failed: true, found: true },
   skippedUpdateVersion: MOCK_UPDATE === "skipped" ? "0.2.0" : null,
   downloadsOrder: "added",
-  pikpak: { parallelFiles: 2, connectionsPerFile: 2, removeCopies: false },
+  pikpak: { parallelFiles: 2, connectionsPerFile: 2, ownCopies: "keep" },
 };
 
 // ---------------------------------------------------------------------------
@@ -171,7 +171,10 @@ function seedJob(
   jobs.set(row.id, { listCount: null, listTotal: null, alreadySaved: null, libraryId: null, phase: null, commentsCount: null, pageMediaChoices: [], retry: null, ...row });
 }
 
-/** #pikpakRetry=1: a PikPak download waiting to try again, first in the queue, with its record. */
+/**
+ * #pikpakRetry=1: a PikPak download waiting to try again, first in the queue, with its record,
+ * and after it one whose wait is over and that waits for its turn.
+ */
 const RETRY_JOB_ID = 17;
 const RETRY_WAIT_S = 30;
 const RETRY_TOTAL = 3 * 1024 * 1024 * 1024;
@@ -218,7 +221,14 @@ if (readDebugHash().pikpakRetry) {
     speedBytesPerS: null,
     etaS: null,
     error: null,
-    retry: { count: 3, resumeAt: Math.floor(Date.now() / 1000) + RETRY_WAIT_S, reason: "HTTP 503" },
+    retry: {
+      count: 3,
+      resumeAt: Math.floor(Date.now() / 1000) + RETRY_WAIT_S,
+      reason: "HTTP 503: service unavailable",
+      category: "Network",
+      httpStatus: 503,
+      queued: false,
+    },
     details: details({
       title: "散歩 2026-05-23.mp4",
       site: "PikPak",
@@ -228,7 +238,33 @@ if (readDebugHash().pikpakRetry) {
     outputPath: null,
     skipped: null,
   });
-  nextJobId = RETRY_JOB_ID + 1;
+  seedJob({
+    id: RETRY_JOB_ID + 1,
+    url: "https://mypikpak.com/s/open/walk-8",
+    state: "Downloading",
+    attempt: 1,
+    progress: 0.18,
+    speedBytesPerS: null,
+    etaS: null,
+    error: null,
+    retry: {
+      count: 7,
+      resumeAt: Math.floor(Date.now() / 1000),
+      reason: "connection reset by peer",
+      category: "Network",
+      httpStatus: null,
+      queued: true,
+    },
+    details: details({
+      title: "散歩 2026-05-24.mp4",
+      site: "PikPak",
+      durationS: 653,
+      thumbnailUrl: "/mock-assets/page-3.jpg",
+    }),
+    outputPath: null,
+    skipped: null,
+  });
+  nextJobId = RETRY_JOB_ID + 2;
   setTimeout(
     () => {
       if (jobs.get(RETRY_JOB_ID)?.retry) {

@@ -201,10 +201,20 @@
   background: var(--accent-fill);
 }
 
+/* Above the scrolling files, inset like their folder headings: it keeps the same room for a
+   scrollbar, so the two end at one edge. */
+.selectAllRow {
+  flex: none;
+  overflow: hidden;
+  scrollbar-gutter: stable;
+  padding: 0 16px;
+}
+
 .body {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
   /* No padding on top: files would show above a sticky heading. */
   padding: 0 16px 12px;
 }
@@ -441,6 +451,10 @@
   .notice,
   .footer {
     padding-right: 14px;
+  }
+
+  .selectAllRow {
+    padding: 0 10px;
   }
 
   .body {

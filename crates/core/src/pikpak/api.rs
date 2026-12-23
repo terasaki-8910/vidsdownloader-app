@@ -35,6 +35,8 @@ const RETRY_WAITS: [u32; 3] = [1, 2, 4];
 const MAX_RETRY_AFTER_S: u64 = 60;
 /// How long the copy to the user's drive may take, in ticks; it is polled once a tick.
 const TASK_TICKS: u32 = 60;
+/// How far this PC's clock may be ahead of PikPak's.
+const CLOCK_DIFFERENCE_S: i64 = 10 * 60;
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 const MAX_MESSAGE_CHARS: usize = 300;
 const SHARE_REFERER: &str = "https://mypikpak.com/";
@@ -107,6 +109,8 @@ pub struct DownloadLink {
     pub url: String,
     /// The copy in the user's drive the URL comes from, if it does.
     pub own_file_id: Option<String>,
+    /// When that copy was asked for, in Unix seconds, if this client made it.
+    pub own_copied_at: Option<i64>,
     /// Unix seconds.
     pub expires_at: Option<i64>,
 }
@@ -175,6 +179,30 @@ impl<'a> Call<'a> {
             body: Some(body),
         }
     }
+}
+
+/// A copy this client saved to the user's drive.
+#[derive(Clone)]
+struct OwnCopy {
+    id: String,
+    /// Unix seconds.
+    asked_at: i64,
+}
+
+impl OwnCopy {
+    fn dated(&self, link: DownloadLink) -> DownloadLink {
+        DownloadLink {
+            own_copied_at: Some(self.asked_at),
+            ..link
+        }
+    }
+}
+
+/// How much of a file a link serves.
+enum Reach {
+    Whole,
+    /// Only a part, or a shortened version of this size.
+    Part(Option<u64>),
 }
 
 struct Reply {
@@ -254,7 +282,7 @@ pub struct PikPakClient {
     restoring: Mutex<()>,
     /// Copies made by this client, by share and file id: a link that failed after the copy
     /// was made does not copy the file a second time.
-    restored: Mutex<HashMap<(String, String), String>>,
+    restored: Mutex<HashMap<(String, String), OwnCopy>>,
     agent: ureq::Agent,
     /// Follows redirects, which the API requests must not.
     media_agent: ureq::Agent,
@@ -386,7 +414,8 @@ impl PikPakClient {
     }
 
     /// A URL that serves the complete file: the app's earlier copy in the user's drive, the
-    /// share's own link, or a new copy in the drive. A preview stream is never returned.
+    /// share's own link, or a new copy in the drive. A preview stream or a link that ends in
+    /// the middle of the file is never returned.
     pub fn link(
         &self,
         item: &PikPakItem,
@@ -406,44 +435,18 @@ impl PikPakClient {
             }
             None => String::new(),
         };
-        let query = [
-            ("share_id", item.share_id.as_str()),
-            ("file_id", item.file_id.as_str()),
-            ("pass_code_token", token.as_str()),
-        ];
-        let body = self.call(Call::get("/drive/v1/share/file_info", &query), cancel)?;
-        check_share_status(&body)?;
-        let info = Some(&body["file_info"])
-            .filter(|info| info.is_object())
-            .unwrap_or(&body);
-        if let Some(link) = direct_link(info, None) {
-            return Ok(link);
-        }
-
         let mut preview_bytes = None;
-        let stream = info["medias"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|media| &media["link"])
-            .find(|link| is_web_url(text(&link["url"])));
-        if let Some(stream) = stream
-            && item.size > 0
-        {
-            let url = text(&stream["url"]);
-            match self.total_size(url, cancel) {
-                Ok(Some(total)) if total == item.size => {
-                    return Ok(DownloadLink {
-                        url: url.to_owned(),
-                        own_file_id: None,
-                        expires_at: expires_at(text(&stream["expire"]), url),
-                    });
+        // A share known to be short has no better link the next time.
+        if !item.share_is_short {
+            for link in self.share_links(item, &token, cancel)? {
+                match self.reach(&link.url, item.size, cancel) {
+                    Ok(Reach::Whole) => return Ok(link),
+                    Ok(Reach::Part(total)) => preview_bytes = total,
+                    Err(PikPakError::Canceled) => return Err(PikPakError::Canceled),
+                    // Signed in, a copy can still be made without the share's link.
+                    Err(error) if !self.signed_in() => return Err(error),
+                    Err(_) => {}
                 }
-                Ok(total) => preview_bytes = total,
-                Err(PikPakError::Canceled) => return Err(PikPakError::Canceled),
-                // Signed in, a copy can still be made without the stream.
-                Err(error) if !self.signed_in() => return Err(error),
-                Err(_) => {}
             }
         }
         if !self.signed_in() {
@@ -460,29 +463,50 @@ impl PikPakClient {
         let key = (item.share_id.clone(), item.file_id.clone());
         let made = lock(&self.restored).get(&key).cloned();
         if let Some(own) = made
-            && let Some(link) = self.own_link(&own, cancel)?
+            && let Some(link) = self.own_link(&own.id, cancel)?
         {
-            return Ok(link);
+            return Ok(own.dated(link));
         }
-        let own = self.restore(item, &token, cancel)?;
+        let asked_at = unix_now();
+        let own = OwnCopy {
+            id: self.restore(item, &token, cancel)?,
+            asked_at,
+        };
         lock(&self.restored).insert(key, own.clone());
-        self.own_link(&own, cancel)?
+        self.own_link(&own.id, cancel)?
+            .map(|link| own.dated(link))
             .ok_or_else(|| PikPakError::BadAnswer("the saved copy has no download link".to_owned()))
     }
 
-    /// Moves the app's own copy to the drive's trash (files:batchTrash). Never deletes.
-    pub fn trash_own_copy(&self, own_file_id: &str) -> Result<(), PikPakError> {
+    /// Lets go of the copy the app made for `item`: moves it to the drive's trash or, with
+    /// `forever`, deletes it. Deleting needs proof that the app made the file: one older than
+    /// the copy is left alone, and one whose age is unknown goes to the trash.
+    pub fn discard_own_copy(&self, item: &PikPakItem, forever: bool) -> Result<(), PikPakError> {
+        let Some(own_file_id) = item.own_file_id.as_deref() else {
+            return Ok(());
+        };
         if !self.signed_in() {
             return Err(PikPakError::LoginRequired {
                 preview_bytes: None,
             });
         }
-        let body = json!({ "ids": [own_file_id] });
-        self.call(
-            Call::post("/drive/v1/files:batchTrash", body),
-            &CancelToken::new(),
-        )?;
-        lock(&self.restored).retain(|_, id| id != own_file_id);
+        let cancel = CancelToken::new();
+        let mut path = "/drive/v1/files:batchTrash";
+        if forever && let Some(asked_at) = item.own_copied_at {
+            let own = format!("/drive/v1/files/{}", path_id(own_file_id)?);
+            let file = self.call(Call::get(&own, &[]), &cancel)?;
+            if let Ok(created) = OffsetDateTime::parse(text(&file["created_time"]), &Rfc3339) {
+                if created.unix_timestamp() + CLOCK_DIFFERENCE_S < asked_at {
+                    return Err(PikPakError::BadAnswer(
+                        "the file on the drive is older than the app's copy; it was left alone"
+                            .to_owned(),
+                    ));
+                }
+                path = "/drive/v1/files:batchDelete";
+            }
+        }
+        self.call(Call::post(path, json!({ "ids": [own_file_id] })), &cancel)?;
+        lock(&self.restored).retain(|_, own| own.id != own_file_id);
         Ok(())
     }
 
@@ -587,28 +611,74 @@ impl PikPakClient {
         }
     }
 
-    /// The size of what `url` serves, asked with a one-byte range request. `None` when the
-    /// server does not say.
-    fn total_size(&self, url: &str, cancel: &CancelToken) -> Result<Option<u64>, PikPakError> {
-        let reply = self.with_retries(cancel, || {
-            let response = self
-                .media_agent
-                .get(url)
-                .header("Range", "bytes=0-0")
-                .header("Accept-Encoding", "identity")
-                .header("Referer", SHARE_REFERER)
-                .call()?;
-            Ok(Reply {
-                status: response.status().as_u16(),
-                body: None,
-                retry_after_s: header(&response, "retry-after").and_then(|v| v.parse().ok()),
-                content_range: header(&response, "content-range"),
-            })
-        })?;
-        Ok(reply
-            .content_range
-            .filter(|_| (200..300).contains(&reply.status))
-            .and_then(|range| range.rsplit_once('/')?.1.trim().parse().ok()))
+    /// The links the share itself has for the file: the file's own, then its first stream. None
+    /// for a file without a listed size, which nothing can be compared with.
+    fn share_links(
+        &self,
+        item: &PikPakItem,
+        pass_code_token: &str,
+        cancel: &CancelToken,
+    ) -> Result<Vec<DownloadLink>, PikPakError> {
+        let query = [
+            ("share_id", item.share_id.as_str()),
+            ("file_id", item.file_id.as_str()),
+            ("pass_code_token", pass_code_token),
+        ];
+        let body = self.call(Call::get("/drive/v1/share/file_info", &query), cancel)?;
+        check_share_status(&body)?;
+        if item.size == 0 {
+            return Ok(Vec::new());
+        }
+        let info = Some(&body["file_info"])
+            .filter(|info| info.is_object())
+            .unwrap_or(&body);
+        let stream = info["medias"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|media| &media["link"])
+            .find(|link| is_web_url(text(&link["url"])))
+            .map(|link| {
+                let url = text(&link["url"]);
+                DownloadLink {
+                    url: url.to_owned(),
+                    own_file_id: None,
+                    own_copied_at: None,
+                    expires_at: expires_at(text(&link["expire"]), url),
+                }
+            });
+        Ok(direct_link(info, None).into_iter().chain(stream).collect())
+    }
+
+    /// Whether `url` hands out all `size` bytes. For viewers of a shared video PikPak's
+    /// delivery servers name the full size but refuse what lies past the first 40 to 60
+    /// percent with 416, for some files all but the last bytes. So one byte is asked for
+    /// well past that point and one at the end; the first byte alone proves nothing.
+    fn reach(&self, url: &str, size: u64, cancel: &CancelToken) -> Result<Reach, PikPakError> {
+        for at in [size / 4 * 3, size - 1] {
+            let reply = self.with_retries(cancel, || {
+                let response = self
+                    .media_agent
+                    .get(url)
+                    .header("Range", format!("bytes={at}-{at}"))
+                    .header("Accept-Encoding", "identity")
+                    .header("Referer", SHARE_REFERER)
+                    .call()?;
+                Ok(Reply {
+                    status: response.status().as_u16(),
+                    body: None,
+                    retry_after_s: header(&response, "retry-after").and_then(|v| v.parse().ok()),
+                    content_range: header(&response, "content-range"),
+                })
+            })?;
+            let total = reply
+                .content_range
+                .and_then(|range| range.rsplit_once('/')?.1.trim().parse().ok());
+            if reply.status != 206 || total != Some(size) {
+                return Ok(Reach::Part(total.filter(|total| *total != size)));
+            }
+        }
+        Ok(Reach::Whole)
     }
 
     /// A drive API request, repeated with a new captcha token or session when the answer
@@ -1142,6 +1212,7 @@ fn direct_link(file: &Value, own_file_id: Option<&str>) -> Option<DownloadLink> 
     Some(DownloadLink {
         url: url.to_owned(),
         own_file_id: own_file_id.map(str::to_owned),
+        own_copied_at: None,
         expires_at: expires_at(expire, url),
     })
 }

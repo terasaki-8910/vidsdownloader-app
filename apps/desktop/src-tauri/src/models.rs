@@ -2,6 +2,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use vids_core::executor::PageMediaChoice;
+use vids_core::pikpak::OwnCopies;
 use vids_core::queue::{AlreadySaved, JobView};
 use vids_core::store::LibraryItem;
 use vids_core::types::{ErrorCategory, JobPhase, JobState, RetryWait};
@@ -128,9 +129,24 @@ pub struct PikPakSettings {
     pub parallel_files: u32,
     /// Connections per file, 1..=8.
     pub connections_per_file: u32,
-    /// Move the copy a download needed in the user's own PikPak drive to its trash once the
-    /// file is saved here. Off: the user's drive is never changed beyond adding the copies.
-    pub remove_copies: bool,
+    /// What happens to the copy a download needed in the user's own PikPak drive once the
+    /// file is saved here. Up to 0.1.25 this was a switch, `removeCopies`: on meant the trash.
+    #[serde(alias = "removeCopies", deserialize_with = "own_copies")]
+    pub own_copies: OwnCopies,
+}
+
+fn own_copies<'de, D: serde::Deserializer<'de>>(value: D) -> Result<OwnCopies, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Switch(bool),
+        Choice(OwnCopies),
+    }
+    Ok(match Stored::deserialize(value)? {
+        Stored::Switch(false) => OwnCopies::Keep,
+        Stored::Switch(true) => OwnCopies::Trash,
+        Stored::Choice(copies) => copies,
+    })
 }
 
 impl Default for PikPakSettings {
@@ -138,7 +154,7 @@ impl Default for PikPakSettings {
         Self {
             parallel_files: 2,
             connections_per_file: 2,
-            remove_copies: false,
+            own_copies: OwnCopies::Keep,
         }
     }
 }
@@ -468,6 +484,25 @@ pub struct ToolProgress {
 mod tests {
     use super::*;
     use vids_core::queue::{JobDetails as CoreJobDetails, JobFailure, JobId, JobOutcome};
+
+    #[test]
+    fn the_former_copies_switch_is_still_read() {
+        let read = |json: &str| {
+            serde_json::from_str::<PikPakSettings>(json)
+                .unwrap()
+                .own_copies
+        };
+        assert_eq!(read(r#"{"removeCopies":true}"#), OwnCopies::Trash);
+        assert_eq!(read(r#"{"removeCopies":false}"#), OwnCopies::Keep);
+        assert_eq!(read(r#"{"parallelFiles":3}"#), OwnCopies::Keep);
+        let chosen = PikPakSettings {
+            own_copies: OwnCopies::Delete,
+            ..PikPakSettings::default()
+        };
+        let json = serde_json::to_string(&chosen).unwrap();
+        assert!(json.contains(r#""ownCopies":"delete""#), "{json}");
+        assert_eq!(read(&json), OwnCopies::Delete);
+    }
 
     #[test]
     fn job_view_maps_details_outcome_and_error() {

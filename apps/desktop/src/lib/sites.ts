@@ -2,6 +2,9 @@ import type { Account, Site } from "../ipc/contract";
 import type { Translations } from "../i18n/types";
 import { formatMonthDay } from "./format";
 
+/** The domain that marks a site as PikPak. */
+export const PIKPAK_DOMAIN = "mypikpak.com";
+
 /** The account a download from this site uses: the selected one, else the first. */
 export function selectedAccount(site: Site): Account | null {
   return site.accounts.find((a) => a.id === site.selectedAccountId) ?? site.accounts[0] ?? null;

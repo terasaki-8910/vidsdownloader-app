@@ -2,12 +2,14 @@
 //! trying can help, check the content, record it.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::gate::{Gate, Pass, Priority};
-use super::{DownloadLink, PikPakClient, PikPakError, PikPakItem, SITE_NAME, gcid, target};
+use super::{
+    DownloadLink, OwnCopies, PikPakClient, PikPakError, PikPakItem, SITE_NAME, gcid, target,
+};
 use crate::cookie_jar::unix_now;
 use crate::executor::{JobOptions, already_saved_outcome};
 use crate::naming::TargetOs;
@@ -29,8 +31,12 @@ const WAITS: [Duration; 5] = [
     Duration::from_secs(120),
 ];
 /// Waits up to this long keep the file's place among the running ones. A longer wait gives
-/// it to the next file and the waiting file goes first when a place is free again.
+/// it to the next file and the waiting file goes first when a place is free again. How many
+/// new files start meanwhile is limited (see [`super::gate`]).
 const KEEP_PLACE: Duration = Duration::from_secs(15);
+/// After this many failures in a row a waiting file no longer keeps new files from starting:
+/// some files may never get better.
+const HOLDS_NEW_FILES: u32 = 8;
 /// The longest wait a server can ask for.
 const LONGEST_WAIT: Duration = Duration::from_secs(60 * 60);
 /// A try that brought this much counts as progress, and the waits start over.
@@ -48,8 +54,8 @@ const LINK_MARGIN_S: i64 = 60;
 pub trait LinkSource: Send + Sync + 'static {
     /// A URL that serves the complete file.
     fn link(&self, item: &PikPakItem, cancel: &CancelToken) -> Result<DownloadLink, PikPakError>;
-    /// Moves the copy the app made on the user's drive to that drive's trash.
-    fn trash_own_copy(&self, own_file_id: &str) -> Result<(), PikPakError>;
+    /// Moves the copy the app made on the user's drive to that drive's trash, or deletes it.
+    fn discard_own_copy(&self, item: &PikPakItem, forever: bool) -> Result<(), PikPakError>;
 }
 
 impl LinkSource for PikPakClient {
@@ -57,8 +63,8 @@ impl LinkSource for PikPakClient {
         Self::link(self, item, cancel)
     }
 
-    fn trash_own_copy(&self, own_file_id: &str) -> Result<(), PikPakError> {
-        Self::trash_own_copy(self, own_file_id)
+    fn discard_own_copy(&self, item: &PikPakItem, forever: bool) -> Result<(), PikPakError> {
+        Self::discard_own_copy(self, item, forever)
     }
 }
 
@@ -68,25 +74,29 @@ pub struct Limits {
     gate: Arc<Gate>,
     files: AtomicU32,
     connections_per_file: AtomicU32,
-    remove_copies: AtomicBool,
+    copies: Mutex<OwnCopies>,
 }
 
 impl Limits {
-    pub fn new(files: u32, connections_per_file: u32, remove_copies: bool) -> Self {
+    pub fn new(files: u32, connections_per_file: u32, copies: OwnCopies) -> Self {
         Self {
             gate: Gate::new(files as usize),
             files: AtomicU32::new(files.max(1)),
             connections_per_file: AtomicU32::new(connections_per_file.max(1)),
-            remove_copies: AtomicBool::new(remove_copies),
+            copies: Mutex::new(copies),
         }
     }
 
-    pub fn set(&self, files: u32, connections_per_file: u32, remove_copies: bool) {
+    pub fn set(&self, files: u32, connections_per_file: u32, copies: OwnCopies) {
         self.files.store(files.max(1), Ordering::Relaxed);
         self.connections_per_file
             .store(connections_per_file.max(1), Ordering::Relaxed);
-        self.remove_copies.store(remove_copies, Ordering::Relaxed);
+        *lock(&self.copies) = copies;
         self.gate.set_limit(files as usize);
+    }
+
+    fn copies(&self) -> OwnCopies {
+        *lock(&self.copies)
     }
 
     fn connections(&self) -> u32 {
@@ -103,8 +113,26 @@ pub struct Downloader {
     store: Arc<Mutex<Store>>,
     http: Http,
     limits: Arc<Limits>,
+    /// Copies on the user's drive that running jobs download from.
+    copies_in_use: Arc<AtomicUsize>,
     os: TargetOs,
     waits: [Duration; 5],
+}
+
+/// Counts a job's copy among those in use for as long as the job runs.
+struct CopyInUse(Arc<AtomicUsize>);
+
+impl CopyInUse {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for CopyInUse {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Why an attempt of a job ends without the file.
@@ -129,6 +157,8 @@ struct Trouble {
 enum Next {
     /// Trying again cannot help.
     Stop,
+    /// Try again at once: the next try takes another way.
+    Now,
     /// Try again for as long as it takes.
     Wait,
     /// Try again, but not forever.
@@ -150,6 +180,7 @@ impl Downloader {
             store,
             http,
             limits,
+            copies_in_use: Arc::default(),
             os,
             waits: WAITS,
         }
@@ -173,11 +204,16 @@ impl Downloader {
             return Ok(already_saved_outcome(saved));
         }
         let log = Arc::new(Log::new(Arc::clone(&self.store), job.id.0, item.size));
+        let copy = item
+            .own_file_id
+            .is_some()
+            .then(|| CopyInUse::new(&self.copies_in_use));
         let mut attempt = Attempt {
             owner: self,
             job,
             options,
             item,
+            copy,
             log: Arc::clone(&log),
         };
         match attempt.run().await {
@@ -258,6 +294,7 @@ struct Attempt<'a> {
     job: &'a JobContext,
     options: JobOptions,
     item: PikPakItem,
+    copy: Option<CopyInUse>,
     log: Arc<Log>,
 }
 
@@ -326,6 +363,7 @@ impl Attempt<'_> {
             }
             let limited = match trouble.next {
                 Next::Stop => return Err(trouble.into_end()),
+                Next::Now => continue,
                 // A link that worked before has expired; only a new one that is refused too has
                 // to wait.
                 Next::AtOnce if progressed || used_link => continue,
@@ -363,7 +401,7 @@ impl Attempt<'_> {
     async fn enter(&self, priority: Priority) -> Result<Pass, End> {
         let gate = &self.owner.limits.gate;
         tokio::select! {
-            pass = gate.enter(priority) => Ok(pass),
+            pass = gate.enter(priority, self.job.id.0) => Ok(pass),
             () = self.job.cancel.cancelled() => Err(End::Canceled),
         }
     }
@@ -446,6 +484,7 @@ impl Attempt<'_> {
                 fresh
             }
         };
+        let from_share = fresh.own_file_id.is_none();
         let url = link.insert(fresh).url.clone();
 
         let (http, part_file, cancel) = (
@@ -502,6 +541,16 @@ impl Attempt<'_> {
         *tuner = used_tuner;
         self.job.sink.set_transfer(None, None);
         result.map_err(|failure| {
+            // Beyond this point the share serves nobody but its owner, whatever link it gives.
+            // The bytes so far are the file's own, and a copy continues them.
+            if failure.http_status == Some(416) && from_share && !self.item.share_is_short {
+                self.item.share_is_short = true;
+                self.store_item();
+                return Trouble {
+                    next: Next::Now,
+                    ..Trouble::from_round(failure)
+                };
+            }
             if failure.kind == FailureKind::Replaced {
                 part.restart();
                 self.log.at(0);
@@ -523,13 +572,38 @@ impl Attempt<'_> {
             link = blocking(move || links.link(&item, &cancel)) => link,
             () = self.job.cancel.cancelled() => Err(PikPakError::Canceled),
         }
-        .map_err(Trouble::from_api)?;
+        .map_err(|error| {
+            let full = error == PikPakError::DriveFull;
+            let mut trouble = Trouble::from_api(error);
+            if full {
+                trouble.next = self.after_full_drive();
+            }
+            trouble
+        })?;
+        if link.own_file_id.is_some() && self.copy.is_none() {
+            self.copy = Some(CopyInUse::new(&self.owner.copies_in_use));
+        }
         if link.own_file_id.is_some() && link.own_file_id != self.item.own_file_id {
             // Remembered at once: the next link comes from the same copy.
             self.item.own_file_id.clone_from(&link.own_file_id);
+            self.item.own_copied_at = link.own_copied_at;
             self.store_item();
         }
         Ok(link)
+    }
+
+    /// A full drive gets room again when copies are deleted once their files are saved.
+    fn after_full_drive(&self) -> Next {
+        if self.owner.limits.copies() != OwnCopies::Delete {
+            return Next::Stop;
+        }
+        let in_use = self.owner.copies_in_use.load(Ordering::Relaxed);
+        if in_use > usize::from(self.copy.is_some()) {
+            Next::Wait
+        } else {
+            // The last copy may have been deleted since the drive was found full.
+            Next::WaitLimited
+        }
     }
 
     /// Compares the complete file with the hash PikPak lists for it.
@@ -604,19 +678,28 @@ impl Attempt<'_> {
         let step = (count as usize - 1).min(self.owner.waits.len() - 1);
         let pause =
             self.owner.waits[step].max(trouble.retry_after.unwrap_or_default().min(LONGEST_WAIT));
-        if pause > KEEP_PLACE.min(self.owner.waits[1]) {
-            *pass = None;
-        }
-        self.job.sink.set_retry(Some(RetryWait {
+        let leaves = pause > KEEP_PLACE.min(self.owner.waits[1]);
+        let _started = leaves
+            .then(|| pass.take())
+            .flatten()
+            .map(Pass::park)
+            .filter(|_| count <= HOLDS_NEW_FILES);
+        let mut shown = RetryWait {
             count,
             resume_at: unix_now() + i64::try_from(pause.as_secs()).unwrap_or(0),
             reason: trouble.message.clone(),
-        }));
+            category: trouble.category,
+            http_status: trouble.http_status,
+            queued: false,
+        };
+        self.job.sink.set_retry(Some(shown.clone()));
         tokio::select! {
             () = tokio::time::sleep(pause) => {}
             () = self.job.cancel.cancelled() => return Err(End::Canceled),
         }
         if pass.is_none() {
+            shown.queued = true;
+            self.job.sink.set_retry(Some(shown));
             *pass = Some(self.enter(Priority::Resume).await?);
         }
         self.job.sink.set_retry(None);
@@ -625,24 +708,22 @@ impl Attempt<'_> {
     }
 
     async fn remove_copy(&self) {
-        let Some(id) = self.item.own_file_id.clone() else {
-            return;
-        };
-        if !self.owner.limits.remove_copies.load(Ordering::Relaxed) {
+        let copies = self.owner.limits.copies();
+        if self.item.own_file_id.is_none() || copies == OwnCopies::Keep {
             return;
         }
-        let links = Arc::clone(&self.owner.links);
-        if let Err(error) = blocking(move || links.trash_own_copy(&id)).await {
+        let (links, item) = (Arc::clone(&self.owner.links), self.item.clone());
+        let forever = copies == OwnCopies::Delete;
+        if let Err(error) = blocking(move || links.discard_own_copy(&item, forever)).await {
             // The file is saved; a copy left on the drive is no reason to fail.
             self.log.add(
                 TransferEvent::Error,
                 None,
-                format!("could not move the copy on PikPak to its trash: {error}"),
+                format!("could not remove the copy on PikPak: {error}"),
             );
         }
     }
 
-    /// Keeps what this attempt found out for later ones.
     /// Once there is no partial file: removing the row must not delete that of another job
     /// that has taken the name since.
     fn forget_target(&mut self) {
@@ -650,6 +731,7 @@ impl Attempt<'_> {
         self.store_item();
     }
 
+    /// Keeps what this attempt found out for later ones.
     fn store_item(&mut self) {
         self.options.pikpak = Some(self.item.clone());
         match serde_json::to_value(&self.options) {

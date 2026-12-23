@@ -25,6 +25,7 @@ const RESTORE: &str = "/api/drive/v1/share/restore";
 const OWN: &str = "/api/drive/v1/files/own1";
 const TASK: &str = "/api/drive/v1/tasks/task1";
 const TRASH: &str = "/api/drive/v1/files:batchTrash";
+const DELETE: &str = "/api/drive/v1/files:batchDelete";
 const MEDIA: &str = "/media/stream";
 
 #[derive(Clone)]
@@ -245,6 +246,8 @@ fn item() -> PikPakItem {
         duration_s: None,
         pass_code: None,
         own_file_id: None,
+        own_copied_at: None,
+        share_is_short: false,
         target: None,
     }
 }
@@ -687,8 +690,38 @@ fn trouble_that_stays_is_reported_after_four_tries() {
 struct Drive {
     own: Option<Value>,
     file_info: Value,
-    stream_total: Option<u64>,
+    stream: Option<Stream>,
     restore: Option<Value>,
+}
+
+/// What a delivery server says the file's size is, and which of its bytes it hands out.
+#[derive(Clone, Copy)]
+struct Stream {
+    total: u64,
+    served: fn(u64) -> bool,
+}
+
+fn whole(total: u64) -> Option<Stream> {
+    Some(Stream {
+        total,
+        served: |_| true,
+    })
+}
+
+impl Stream {
+    fn answer(self, hit: &Hit) -> Answer {
+        let range = hit.headers["range"].strip_prefix("bytes=").unwrap();
+        let (first, last) = range.split_once('-').unwrap();
+        let first: u64 = first.parse().unwrap();
+        if first < self.total && (self.served)(first) {
+            status(206, json!("x")).header(
+                "Content-Range",
+                format!("bytes {first}-{last}/{}", self.total),
+            )
+        } else {
+            status(416, json!("")).header("Content-Range", format!("bytes */{}", self.total))
+        }
+    }
 }
 
 impl Drive {
@@ -699,9 +732,7 @@ impl Drive {
                 let info = self.file_info.to_string().replace("BASE", &hit.base);
                 Some(ok(serde_json::from_str(&info).unwrap()))
             }
-            MEDIA => self.stream_total.map(|total| {
-                status(206, json!("x")).header("Content-Range", format!("bytes 0-0/{total}"))
-            }),
+            MEDIA => self.stream.map(|stream| stream.answer(hit)),
             RESTORE => self.restore.clone().map(ok),
             _ => None,
         })
@@ -757,7 +788,7 @@ fn the_earlier_copy_in_the_drive_comes_first() {
 #[test]
 fn a_copy_that_is_gone_or_trashed_leads_back_to_the_share() {
     let share = json!({ "file_info": {
-        "web_content_link": "https://dl.example/shared?Expires=1900000000&sig=s",
+        "web_content_link": "BASE/media/stream?Expires=1900000000&sig=s",
     } });
     let item = PikPakItem {
         own_file_id: Some("own1".to_owned()),
@@ -770,19 +801,24 @@ fn a_copy_that_is_gone_or_trashed_leads_back_to_the_share() {
                 404,
                 json!({ "error_code": 5, "error": "file_not_found" }),
             )),
-            FILE_INFO => Some(ok(share.clone())),
+            FILE_INFO => {
+                let info = share.to_string().replace("BASE", &hit.base);
+                Some(ok(serde_json::from_str(&info).unwrap()))
+            }
+            MEDIA => whole(1000).map(|stream| stream.answer(hit)),
             _ => None,
         }
     });
     let trashed = Drive {
         own: Some(json!({ "trashed": true, "web_content_link": "https://dl.example/t" })),
         file_info: share,
+        stream: whole(1000),
         ..Drive::default()
     }
     .start();
     for fake in [gone, trashed] {
         let got = link(&fake.signed_in(), &item).unwrap();
-        assert!(got.url.starts_with("https://dl.example/shared"));
+        assert!(got.url.contains("/media/stream?"), "{}", got.url);
         assert_eq!(got.own_file_id, None);
         assert_eq!(got.expires_at, Some(1_900_000_000));
     }
@@ -791,7 +827,8 @@ fn a_copy_that_is_gone_or_trashed_leads_back_to_the_share() {
 #[test]
 fn the_shares_own_link_serves_without_a_login() {
     let fake = Drive {
-        file_info: json!({ "web_content_link": "https://dl.example/f?e=1900000001" }),
+        file_info: json!({ "web_content_link": "BASE/media/stream?e=1900000001" }),
+        stream: whole(1000),
         ..Drive::default()
     }
     .start();
@@ -807,14 +844,15 @@ fn the_shares_own_link_serves_without_a_login() {
 fn a_stream_of_the_full_size_is_the_file() {
     let fake = Drive {
         file_info: stream(),
-        stream_total: Some(1000),
+        stream: whole(1000),
         ..Drive::default()
     }
     .start();
     let got = link(&fake.anonymous(), &item()).unwrap();
     assert_eq!(got.url, format!("{}/media/stream?sig=s", fake.base));
     let probe = &fake.hits(MEDIA)[0];
-    assert_eq!(probe.headers["range"], "bytes=0-0");
+    assert_eq!(probe.headers["range"], "bytes=750-750");
+    assert_eq!(fake.hits(MEDIA)[1].headers["range"], "bytes=999-999");
     assert_eq!(probe.headers["referer"], "https://mypikpak.com/");
     assert!(probe.headers["user-agent"].contains("Mozilla"));
     assert!(!probe.headers.contains_key("authorization"));
@@ -824,7 +862,7 @@ fn a_stream_of_the_full_size_is_the_file() {
 fn a_shortened_preview_needs_a_login() {
     let fake = Drive {
         file_info: stream(),
-        stream_total: Some(400),
+        stream: whole(400),
         ..Drive::default()
     }
     .start();
@@ -844,6 +882,68 @@ fn a_shortened_preview_needs_a_login() {
         })
     );
     assert_eq!(fake.count(MEDIA), 1);
+}
+
+/// PikPak's delivery servers name the full size even for a link that ends in the middle:
+/// what lies past its end is refused with 416, for some files all but the last bytes.
+#[test]
+fn a_share_link_that_ends_in_the_middle_is_not_the_file() {
+    let ends: [fn(u64) -> bool; 2] = [|at| at < 550, |at| !(550..990).contains(&at)];
+    let direct = json!({ "file_info": { "web_content_link": "BASE/media/stream?sig=s" } });
+    for (served, file_info) in ends
+        .into_iter()
+        .flat_map(|end| [stream(), direct.clone()].map(|file_info| (end, file_info)))
+    {
+        let fake = Drive {
+            own: Some(own_file("https://dl.example/own")),
+            file_info,
+            stream: Some(Stream {
+                total: 1000,
+                served,
+            }),
+            restore: Some(restored()),
+        }
+        .start();
+        assert_eq!(
+            link(&fake.anonymous(), &item()),
+            Err(PikPakError::LoginRequired {
+                preview_bytes: None,
+            })
+        );
+        assert_eq!(fake.count(RESTORE), 0);
+
+        let before = unix_now();
+        let got = link(&fake.signed_in(), &item()).unwrap();
+        assert_eq!(got.url, "https://dl.example/own");
+        assert_eq!(got.own_file_id.as_deref(), Some("own1"));
+        assert!(got.own_copied_at.is_some_and(|at| at >= before));
+    }
+}
+
+#[test]
+fn a_share_known_to_end_in_the_middle_is_not_asked_for_a_link() {
+    let fake = Drive {
+        own: Some(own_file("https://dl.example/own")),
+        file_info: stream(),
+        stream: whole(1000),
+        restore: Some(restored()),
+    }
+    .start();
+    let item = PikPakItem {
+        share_is_short: true,
+        ..item()
+    };
+    assert_eq!(
+        link(&fake.anonymous(), &item),
+        Err(PikPakError::LoginRequired {
+            preview_bytes: None,
+        })
+    );
+    assert_eq!(
+        link(&fake.signed_in(), &item).unwrap().url,
+        "https://dl.example/own"
+    );
+    assert_eq!(fake.count(MEDIA), 0);
 }
 
 #[test]
@@ -866,7 +966,7 @@ fn signed_in_a_preview_is_replaced_by_a_copy_in_the_drive() {
     let fake = Drive {
         own: Some(own_file("https://dl.example/own")),
         file_info: stream(),
-        stream_total: Some(400),
+        stream: whole(400),
         restore: Some(restored()),
     }
     .start();
@@ -921,7 +1021,7 @@ fn a_copy_already_made_is_not_made_again() {
     assert!(link(&client, &item()).is_ok());
     assert_eq!(fake.count(RESTORE), 1);
 
-    client.trash_own_copy("own1").unwrap();
+    client.discard_own_copy(&copied(None), false).unwrap();
     let trash = &fake.hits(TRASH)[0];
     assert_eq!(trash.method, "POST");
     assert_eq!(trash.body, json!({ "ids": ["own1"] }));
@@ -930,11 +1030,55 @@ fn a_copy_already_made_is_not_made_again() {
     assert_eq!(fake.count(RESTORE), 2);
 }
 
+/// An item whose copy in the drive the app made at this time.
+fn copied(at: Option<i64>) -> PikPakItem {
+    PikPakItem {
+        own_file_id: Some("own1".to_owned()),
+        own_copied_at: at,
+        ..item()
+    }
+}
+
+#[test]
+fn only_a_copy_the_app_made_is_deleted_for_good() {
+    const MADE: i64 = 1_893_553_445;
+    let drive = |file: Value| {
+        Fake::start(move |hit| match hit.path.as_str() {
+            OWN => Some(ok(file.clone())),
+            TRASH | DELETE => Some(ok(json!({}))),
+            _ => None,
+        })
+    };
+    let made = drive(json!({ "created_time": "2030-01-02T12:04:03.123+09:00" }));
+    let client = made.signed_in();
+    client.discard_own_copy(&copied(Some(MADE)), true).unwrap();
+    assert_eq!(made.hits(DELETE)[0].body, json!({ "ids": ["own1"] }));
+    assert_eq!(made.count(TRASH), 0);
+    // Without the time of the copy, or the file's own, the trash keeps it recoverable.
+    client.discard_own_copy(&copied(None), true).unwrap();
+    assert_eq!((made.count(DELETE), made.count(TRASH)), (1, 1));
+    let undated = drive(json!({}));
+    let client = undated.signed_in();
+    client.discard_own_copy(&copied(Some(MADE)), true).unwrap();
+    assert_eq!((undated.count(DELETE), undated.count(TRASH)), (0, 1));
+
+    // Older than the copy: the user's own file, which is left alone.
+    let older = drive(json!({ "created_time": "2030-01-01T03:04:05Z" }));
+    let result = older
+        .signed_in()
+        .discard_own_copy(&copied(Some(MADE)), true);
+    assert!(
+        matches!(result, Err(PikPakError::BadAnswer(_))),
+        "{result:?}"
+    );
+    assert_eq!((older.count(DELETE), older.count(TRASH)), (0, 0));
+}
+
 #[test]
 fn trashing_needs_a_login() {
     let fake = Fake::start(|_| None);
     assert_eq!(
-        fake.anonymous().trash_own_copy("own1"),
+        fake.anonymous().discard_own_copy(&copied(None), false),
         Err(PikPakError::LoginRequired {
             preview_bytes: None,
         })
@@ -1024,7 +1168,10 @@ fn a_file_no_longer_in_the_share_is_gone() {
 fn an_items_password_opens_the_share_for_its_link() {
     let fake = Fake::start(|hit| match hit.path.as_str() {
         SHARE => Some(ok(json!({ "pass_code_token": "share-token" }))),
-        FILE_INFO => Some(ok(json!({ "web_content_link": "https://dl.example/f" }))),
+        FILE_INFO => Some(ok(
+            json!({ "web_content_link": format!("{}/media/stream", hit.base) }),
+        )),
+        MEDIA => whole(1000).map(|stream| stream.answer(hit)),
         _ => None,
     });
     let item = PikPakItem {
@@ -1115,6 +1262,7 @@ fn no_secret_appears_in_debug_or_error_text() {
     let link = DownloadLink {
         url: "https://SECRET-user@dl.example/file?sig=SECRET-sig#SECRET-part".to_owned(),
         own_file_id: None,
+        own_copied_at: None,
         expires_at: None,
     };
     let shown = format!("{session:?} {access:?} {link:?}");

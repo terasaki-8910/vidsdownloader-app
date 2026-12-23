@@ -114,6 +114,11 @@ pub struct RetryWait {
     pub resume_at: i64,
     /// What went wrong, in English, without URLs or tokens.
     pub reason: String,
+    pub category: ErrorCategory,
+    /// The server's answer, if there was one.
+    pub http_status: Option<u16>,
+    /// The wait is over: it goes on as soon as a running file leaves its place.
+    pub queued: bool,
 }
 
 /// A parsed line of yt-dlp output.

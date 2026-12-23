@@ -5,11 +5,9 @@ import { useEffect, useRef } from "react";
 import type { View } from "../components/Sidebar";
 import { ipc } from "../ipc";
 import { nextFrame } from "../lib/frame";
-import { selectedAccount } from "../lib/sites";
+import { PIKPAK_DOMAIN, selectedAccount } from "../lib/sites";
 import { usePikPak, type PikPakShare } from "../state/PikPakContext";
 import { useSites } from "../state/SitesContext";
-
-const PIKPAK_DOMAIN = "mypikpak.com";
 
 /** How long after the login page closed the account may still be on its way. */
 const ACCOUNT_SETTLE_MS = 2_000;

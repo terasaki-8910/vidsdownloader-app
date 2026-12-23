@@ -2,7 +2,7 @@
 //! purpose.
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use super::super::FileKind;
 use super::*;
@@ -20,7 +20,8 @@ type Links = Box<dyn FnMut(&PikPakItem) -> Result<DownloadLink, PikPakError> + S
 struct FakeLinks {
     next: Mutex<Links>,
     asked: AtomicUsize,
-    trashed: Mutex<Vec<String>>,
+    /// Copies let go of, and whether for good.
+    discarded: Mutex<Vec<(String, bool)>>,
 }
 
 impl LinkSource for FakeLinks {
@@ -29,8 +30,9 @@ impl LinkSource for FakeLinks {
         (self.next.lock().unwrap())(item)
     }
 
-    fn trash_own_copy(&self, own_file_id: &str) -> Result<(), PikPakError> {
-        self.trashed.lock().unwrap().push(own_file_id.to_owned());
+    fn discard_own_copy(&self, item: &PikPakItem, forever: bool) -> Result<(), PikPakError> {
+        let id = item.own_file_id.clone().unwrap();
+        self.discarded.lock().unwrap().push((id, forever));
         Ok(())
     }
 }
@@ -56,6 +58,16 @@ fn plain(url: String) -> Result<DownloadLink, PikPakError> {
     Ok(DownloadLink {
         url,
         own_file_id: None,
+        own_copied_at: None,
+        expires_at: None,
+    })
+}
+
+fn from_copy(url: String, own_file_id: &str) -> Result<DownloadLink, PikPakError> {
+    Ok(DownloadLink {
+        url,
+        own_file_id: Some(own_file_id.to_owned()),
+        own_copied_at: Some(1_900_000_000),
         expires_at: None,
     })
 }
@@ -76,9 +88,9 @@ impl World {
         let links = Arc::new(FakeLinks {
             next: Mutex::new(Box::new(links)),
             asked: AtomicUsize::new(0),
-            trashed: Mutex::default(),
+            discarded: Mutex::default(),
         });
-        let limits = Arc::new(Limits::new(2, 2, false));
+        let limits = Arc::new(Limits::new(2, 2, OwnCopies::Keep));
         let mut downloader = Downloader::new(
             Arc::clone(&links) as Arc<dyn LinkSource>,
             Arc::clone(&store),
@@ -173,10 +185,14 @@ impl World {
         self.log(id).into_iter().map(|entry| entry.kind).collect()
     }
 
-    fn stored_target(&self, id: JobId) -> Option<PathBuf> {
+    fn stored_item(&self, id: JobId) -> PikPakItem {
         let job = lock(&self.store).get_job(id.0 as i64).unwrap();
         let options: JobOptions = serde_json::from_value(job.options_json).unwrap();
-        options.pikpak.unwrap().target
+        options.pikpak.unwrap()
+    }
+
+    fn stored_target(&self, id: JobId) -> Option<PathBuf> {
+        self.stored_item(id).target
     }
 
     fn asked(&self) -> usize {
@@ -207,6 +223,8 @@ fn item(id: &str, data: &[u8]) -> PikPakItem {
         duration_s: Some(12),
         pass_code: None,
         own_file_id: None,
+        own_copied_at: None,
+        share_is_short: false,
         target: None,
     }
 }
@@ -308,7 +326,7 @@ async fn lost_connections_and_dead_links_do_not_lose_the_file_or_its_bytes() {
         number += 1;
         plain(format!("{url}/l{number}"))
     });
-    world.limits.set(1, 1, false);
+    world.limits.set(1, 1, OwnCopies::Keep);
     let id = world.enqueue(item("one", &data));
     let job = world.ended(id).await;
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
@@ -471,7 +489,7 @@ async fn one_failing_file_does_not_hold_up_the_others() {
         }),
         _ => plain(url.clone()),
     });
-    world.limits.set(1, 1, false);
+    world.limits.set(1, 1, OwnCopies::Keep);
     let bad = world.enqueue(item("bad", &data));
     let good: Vec<_> = (0..4)
         .map(|number| world.enqueue(item(&format!("good{number}"), &data)))
@@ -486,6 +504,104 @@ async fn one_failing_file_does_not_hold_up_the_others() {
     world.queue.cancel(bad).unwrap();
     assert_eq!(world.ended(bad).await.state, JobState::Canceled);
     assert_eq!(world.kinds(bad).pop(), Some(TransferEvent::Stopped));
+}
+
+/// Files in trouble must get on with what they have, not hand their places to ever more new
+/// files that then stop half way too.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_in_trouble_go_on_before_many_new_ones_start() {
+    let data = content(1000);
+    let server = serving(&data);
+    let url = server.url.clone();
+    let tries = Arc::new(Mutex::new(Vec::<(String, u32)>::new()));
+    let seen = Arc::clone(&tries);
+    let world = World::new(move |item| {
+        let mut tries = tries.lock().unwrap();
+        let at = tries.iter().position(|(id, _)| *id == item.file_id);
+        let at = at.unwrap_or_else(|| {
+            tries.push((item.file_id.clone(), 0));
+            tries.len() - 1
+        });
+        tries[at].1 += 1;
+        if tries[at].1 <= 6 {
+            return Err(PikPakError::Network("the connection failed".to_owned()));
+        }
+        plain(url.clone())
+    });
+    world.limits.set(1, 1, OwnCopies::Keep);
+    let ids: Vec<_> = (0..6)
+        .map(|number| world.enqueue(item(&format!("file{number}"), &data)))
+        .collect();
+    assert_eq!(world.ended(ids[0]).await.state, JobState::Done);
+    let started = seen.lock().unwrap().len();
+    assert!(
+        started <= 3,
+        "{started} files were started before one was done"
+    );
+    for id in ids {
+        assert_eq!(world.ended(id).await.state, JobState::Done);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_never_get_better_do_not_stop_the_queue_for_good() {
+    let data = content(1000);
+    let server = serving(&data);
+    let url = server.url.clone();
+    let world = World::new(move |item| {
+        if item.file_id.starts_with("bad") {
+            return Err(PikPakError::Network("the connection failed".to_owned()));
+        }
+        plain(url.clone())
+    });
+    world.limits.set(1, 1, OwnCopies::Keep);
+    for number in 0..3 {
+        world.enqueue(item(&format!("bad{number}"), &data));
+    }
+    let good = world.enqueue(item("good", &data));
+    assert_eq!(world.ended(good).await.state, JobState::Done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_file_says_why_and_when_it_waits_for_its_turn() {
+    let data = content(400_000);
+    let served = Arc::clone(&data);
+    let server = Server::start(move |request| {
+        Answer::range(&served, request.range).paced(Duration::from_millis(40))
+    });
+    let url = server.url.clone();
+    let world = World::new(move |item| match item.file_id.as_str() {
+        "bad" => Err(PikPakError::Http {
+            status: 503,
+            retry_after_s: None,
+        }),
+        _ => plain(url.clone()),
+    });
+    world.limits.set(1, 1, OwnCopies::Keep);
+    let bad = world.enqueue(item("bad", &data));
+    let good = world.enqueue(item("good", &data));
+    let waiting = world
+        .until(bad, |job| {
+            job.retry.as_ref().is_some_and(|retry| !retry.queued)
+        })
+        .await
+        .retry
+        .unwrap();
+    assert_eq!(waiting.http_status, Some(503));
+    assert_eq!(waiting.category, ErrorCategory::Network);
+    world
+        .until(bad, |job| {
+            job.retry.as_ref().is_some_and(|retry| retry.queued)
+        })
+        .await;
+    assert_eq!(world.job(good).state, JobState::Downloading);
+    assert_eq!(world.ended(good).await.state, JobState::Done);
+    // The place is free: its tries go on.
+    world
+        .until(bad, |job| {
+            job.retry.as_ref().is_some_and(|retry| !retry.queued)
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -581,17 +697,14 @@ async fn a_copy_on_the_drive_is_used_again_and_removed_when_asked() {
     let log = Arc::clone(&seen);
     let world = World::new(move |item| {
         log.lock().unwrap().push_back(item.own_file_id.clone());
-        Ok(DownloadLink {
-            url: url.clone(),
-            own_file_id: Some("VOcopy".to_owned()),
-            expires_at: None,
-        })
+        from_copy(url.clone(), "VOcopy")
     });
-    world.limits.set(2, 2, true);
+    world.limits.set(2, 2, OwnCopies::Trash);
     let id = world.enqueue(item("one", &data));
     assert_eq!(world.ended(id).await.state, JobState::Done);
     assert_eq!(*seen.lock().unwrap(), [None, Some("VOcopy".to_owned())]);
-    assert_eq!(*world.links.trashed.lock().unwrap(), ["VOcopy"]);
+    let discarded = world.links.discarded.lock().unwrap().clone();
+    assert_eq!(discarded, [("VOcopy".to_owned(), false)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -616,4 +729,150 @@ async fn files_of_one_name_do_not_overwrite_each_other() {
     }
     names.sort();
     assert_eq!(names, ["one (2).mp4", "one.mp4"]);
+}
+
+/// `/share` ends after `cap` bytes and refuses the rest with 416, as PikPak's delivery servers
+/// do for a shared video; every other path serves the whole file. Counts the bytes sent.
+fn capped(data: &Arc<Vec<u8>>, cap: u64) -> (Server, Arc<AtomicUsize>) {
+    let (data, sent) = (Arc::clone(data), Arc::new(AtomicUsize::new(0)));
+    let counted = Arc::clone(&sent);
+    let server = Server::start(move |request: &Request| {
+        let (first, last) = request.range.unwrap();
+        let answer = if request.path != "/share" {
+            Answer::range(&data, request.range)
+        } else if first < cap {
+            Answer::range(&data, Some((first, last.min(cap - 1))))
+        } else {
+            Answer::status(416).header("Content-Range", &format!("bytes */{}", data.len()))
+        };
+        counted.fetch_add(answer.body.len(), Ordering::SeqCst);
+        answer
+    });
+    (server, sent)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_link_that_ends_in_the_middle_is_replaced_by_the_copy() {
+    let data = content(40 * MIB);
+    let (server, sent) = capped(&data, 22 * MIB as u64);
+    let url = server.url.clone();
+    let world = World::new(move |item| {
+        if item.share_is_short {
+            from_copy(format!("{url}/own"), "VOcopy")
+        } else {
+            plain(format!("{url}/share"))
+        }
+    });
+    // One connection: a second one, cut off in the middle, would count bytes never taken.
+    world.limits.set(1, 1, OwnCopies::Keep);
+    let id = world.enqueue(item("one", &data));
+    let job = world.ended(id).await;
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(std::fs::read(job.outcome.unwrap().output_path.unwrap()).unwrap() == *data);
+    // The first half is not downloaded again, and the short link is asked for once.
+    assert!(sent.load(Ordering::SeqCst) < data.len() + 4 * MIB);
+    let kinds = world.kinds(id);
+    assert!(!kinds.contains(&TransferEvent::Restarted), "{kinds:?}");
+    let stored = world.stored_item(id);
+    assert!(stored.share_is_short);
+    assert_eq!(stored.own_file_id.as_deref(), Some("VOcopy"));
+    assert_eq!(stored.own_copied_at, Some(1_900_000_000));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_login_the_first_half_is_kept_until_there_is_one() {
+    let data = content(40 * MIB);
+    let (server, sent) = capped(&data, 22 * MIB as u64);
+    let url = server.url.clone();
+    let signed_in = Arc::new(AtomicBool::new(false));
+    let login = Arc::clone(&signed_in);
+    let world = World::new(move |item| {
+        if !item.share_is_short {
+            plain(format!("{url}/share"))
+        } else if login.load(Ordering::SeqCst) {
+            from_copy(format!("{url}/own"), "VOcopy")
+        } else {
+            Err(PikPakError::LoginRequired {
+                preview_bytes: None,
+            })
+        }
+    });
+    // One connection: a second one, cut off in the middle, would count bytes never taken.
+    world.limits.set(1, 1, OwnCopies::Keep);
+    let id = world.enqueue(item("one", &data));
+    let job = world.ended(id).await;
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(failure_of(&job).category, ErrorCategory::LoginRequired);
+    assert_eq!(world.asked(), 2, "the login is asked for at once");
+    let target = world.stored_target(id).expect("the first half is kept");
+    assert!(transfer::part_path(&target).is_file());
+
+    signed_in.store(true, Ordering::SeqCst);
+    world.queue.retry(id).unwrap();
+    let job = world.ended(id).await;
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(std::fs::read(target).unwrap() == *data);
+    assert!(sent.load(Ordering::SeqCst) < data.len() + 4 * MIB);
+}
+
+/// A drive with room for one copy: a file whose copy does not fit is told so until the one
+/// before it is saved and its copy deleted.
+fn drive_for_one(
+    url: String,
+    discarded: Arc<Mutex<Option<Arc<FakeLinks>>>>,
+) -> impl FnMut(&PikPakItem) -> Result<DownloadLink, PikPakError> + Send {
+    let mut copies: Vec<String> = Vec::new();
+    move |item| {
+        if let Some(links) = &*discarded.lock().unwrap() {
+            let gone = links.discarded.lock().unwrap();
+            copies.retain(|copy| !gone.contains(&(copy.clone(), true)));
+        }
+        let own = format!("VO{}", item.file_id);
+        if !copies.contains(&own) {
+            if !copies.is_empty() {
+                return Err(PikPakError::DriveFull);
+            }
+            copies.push(own.clone());
+        }
+        from_copy(url.clone(), &own)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_drive_is_waited_for_when_finished_copies_are_deleted() {
+    let data = content(2 * MIB);
+    let served = Arc::clone(&data);
+    let server = Server::start(move |request: &Request| {
+        Answer::range(&served, request.range).paced(Duration::from_millis(5))
+    });
+    let links = Arc::new(Mutex::new(None));
+    let world = World::new(drive_for_one(server.url.clone(), Arc::clone(&links)));
+    *links.lock().unwrap() = Some(Arc::clone(&world.links));
+    world.limits.set(3, 1, OwnCopies::Delete);
+    let ids = ["one", "two", "three"].map(|name| world.enqueue(item(name, &data)));
+    for id in ids {
+        let job = world.ended(id).await;
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    }
+    assert_eq!(world.links.discarded.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_drive_ends_the_job_when_copies_stay() {
+    let data = content(2000);
+    for copies in [OwnCopies::Keep, OwnCopies::Trash] {
+        let world = World::new(|_| Err(PikPakError::DriveFull));
+        world.limits.set(2, 2, copies);
+        let id = world.enqueue(item("one", &data));
+        let job = world.ended(id).await;
+        assert_eq!(failure_of(&job).category, ErrorCategory::DriveFull);
+        assert_eq!(world.asked(), 1);
+    }
+    // Nothing the app can delete is in the way: it does not wait for ever.
+    let world = World::new(|_| Err(PikPakError::DriveFull));
+    world.limits.set(2, 2, OwnCopies::Delete);
+    let id = world.enqueue(item("one", &data));
+    let job = world.ended(id).await;
+    assert_eq!(failure_of(&job).category, ErrorCategory::DriveFull);
+    assert_eq!(world.asked(), MAX_STUCK as usize);
 }

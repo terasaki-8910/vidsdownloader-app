@@ -44,6 +44,19 @@ export interface JobDetails {
   thumbnailUrl: string | null;
 }
 
+/** A download waiting to try again by itself; see `JobRow.retry`. */
+export interface RetryWait {
+  count: number;
+  resumeAt: number;
+  reason: string;
+  /** The kind of trouble. */
+  category: ErrorCategory;
+  /** The server's answer, if any. */
+  httpStatus: number | null;
+  /** The wait is over; it goes on as soon as one of the running files leaves its place. */
+  queued: boolean;
+}
+
 /** One row of the download queue. */
 export interface JobRow {
   id: number;
@@ -59,7 +72,7 @@ export interface JobRow {
    * the Unix second of the next try, and what went wrong (English, no URLs). The state stays
    * "Downloading" (or "Probing" when no link could be had) meanwhile; null once it goes on.
    */
-  retry: { count: number; resumeAt: number; reason: string } | null;
+  retry: RetryWait | null;
   speedBytesPerS: number | null;
   etaS: number | null;
   error: { category: ErrorCategory; message: string } | null;
@@ -200,12 +213,16 @@ export interface PikPakSettings {
   parallelFiles: number;
   /** Connections per file, 1..=8 (starts at 2). All PikPak downloads together open at most 16. */
   connectionsPerFile: number;
-  /**
-   * Move the copy a download needed in the user's own PikPak drive to its trash once the file
-   * is saved here. Off by default.
-   */
-  removeCopies: boolean;
+  /** What happens to the copy in the user's own PikPak drive (starts at "keep"). */
+  ownCopies: PikPakOwnCopies;
 }
+
+/**
+ * What happens to the copy the app made in the user's own PikPak drive once the file is saved
+ * here: it stays, moves to the drive's trash, or is removed for good ("delete"). "keep" is the
+ * default.
+ */
+export type PikPakOwnCopies = "keep" | "trash" | "delete";
 
 export type PikPakFileKind = "video" | "image" | "audio" | "archive" | "other";
 

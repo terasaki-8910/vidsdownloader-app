@@ -551,8 +551,12 @@ fn check_answer(
                 return Err(End::NoRanges);
             }
         }
-        // Asked for bytes beyond the end: the content is shorter than it was.
-        416 => return Err(changed("the link has no bytes there".to_owned())),
+        // The content is shorter than it was, or the link serves only a part of it.
+        416 => {
+            return Err(changed(
+                "the link ends before the end of the file".to_owned(),
+            ));
+        }
         _ => {
             let kind = match status {
                 401 | 403 | 404 | 410 => FailureKind::LinkRefused,

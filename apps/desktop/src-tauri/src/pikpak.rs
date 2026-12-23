@@ -161,7 +161,7 @@ impl PikPakState {
             limits: Arc::new(Limits::new(
                 settings.parallel_files,
                 settings.connections_per_file,
-                settings.remove_copies,
+                settings.own_copies,
             )),
             listings: Mutex::default(),
         }
@@ -184,7 +184,7 @@ impl PikPakState {
         self.limits.set(
             settings.parallel_files,
             settings.connections_per_file,
-            settings.remove_copies,
+            settings.own_copies,
         );
     }
 
@@ -399,6 +399,8 @@ fn item(listing: &Listing, base: &[String], file: &ShareFile) -> PikPakItem {
         duration_s: file.duration_s,
         pass_code: listing.pass_code.clone(),
         own_file_id: None,
+        own_copied_at: None,
+        share_is_short: false,
         target: None,
     }
 }

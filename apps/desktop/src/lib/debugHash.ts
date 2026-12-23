@@ -28,7 +28,8 @@
 // #view=methods, #mockCollectMethods=empty, #methodsMenu=<kind>-<id>, and
 // #methodsDialog=<kind>-<id>. #pikpak=open|password|unavailable|network|partial|empty|huge opens
 // the PikPak share picker, #pikpakAccount=in starts logged in to PikPak and #pikpakRetry=1 adds
-// a download waiting to retry (#settings=pikpak shows its settings). Read once on mount.
+// a download waiting to retry and one waiting for its turn (#settings=pikpak shows the
+// settings). Read once on mount.
 import type { Language, Theme } from "../ipc/contract";
 
 export interface DebugHashState {
@@ -129,7 +130,7 @@ export interface DebugHashState {
   pikpak?: MockPikPak;
   /** Mock backend only: the app already has a PikPak login. */
   pikpakAccountIn?: boolean;
-  /** Mock backend only: a PikPak download waiting to try again, with its record (job 17). */
+  /** Mock backend only: PikPak downloads waiting to try again (job 17, with its record) and for a turn (18). */
   pikpakRetry?: boolean;
 }
 

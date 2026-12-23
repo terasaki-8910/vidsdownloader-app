@@ -1,7 +1,8 @@
 import { AlertTriangle, Check, ListPlus } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { JobRow } from "../ipc/contract";
+import type { JobRow, RetryWait } from "../ipc/contract";
 import { useT } from "../i18n/I18nContext";
+import type { Translations } from "../i18n/types";
 import { formatClockDuration, formatSpeed } from "../lib/format";
 import { hasSavedFile, savedNote, skipReasonText } from "../lib/jobNote";
 import styles from "./JobStateLine.module.css";
@@ -42,7 +43,7 @@ export function JobStateLine({ job, showPath = true }: { job: JobRow; showPath?:
   }
 
   if (job.retry && (job.state === "Downloading" || job.state === "Probing")) {
-    return <RetryLine progress={job.progress} count={job.retry.count} resumeAt={job.retry.resumeAt} />;
+    return <RetryLine progress={job.progress} retry={job.retry} />;
   }
 
   switch (job.state) {
@@ -140,16 +141,36 @@ export function JobStateLine({ job, showPath = true }: { job: JobRow; showPath?:
   }
 }
 
-/** Waiting to try again by itself: the bar stands where it stopped, the seconds count down. */
-function RetryLine({ progress, count, resumeAt }: { progress: number | null; count: number; resumeAt: number }) {
+/** Columns a text takes, a full-width character counting two; longer reasons are left out. */
+const REASON_COLUMNS = 44;
+
+function columns(text: string): number {
+  return Array.from(text).reduce((sum, char) => sum + (char.charCodeAt(0) > 0x2e7f ? 2 : 1), 0);
+}
+
+function retryReason({ category, httpStatus }: RetryWait, t: Translations): string {
+  if (httpStatus !== null) return `HTTP ${httpStatus}`;
+  if (category === "Network") return t.pikpak.retryNetwork;
+  // Shown while it waits for other copies to be deleted; the error's own text tells what to do.
+  if (category === "DriveFull") return t.pikpak.retryDriveFull;
+  return columns(t.errors[category]) <= REASON_COLUMNS ? t.errors[category] : t.pikpak.retryError;
+}
+
+/**
+ * Waiting to try again by itself: the bar stands where it stopped. The seconds count down,
+ * and once they are over it may still wait for its turn.
+ */
+function RetryLine({ progress, retry }: { progress: number | null; retry: RetryWait }) {
   const t = useT();
+  const { count, resumeAt, queued } = retry;
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
+    if (queued) return undefined;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [resumeAt]);
+  }, [resumeAt, queued]);
 
   const percent = progress == null ? 0 : Math.round(progress * 100);
   return (
@@ -165,7 +186,12 @@ function RetryLine({ progress, count, resumeAt }: { progress: number | null; cou
         <span style={{ width: `${percent}%` }} />
       </div>
       <div className={styles.pstat}>
-        <span>{t.pikpak.retryWait(count, Math.max(0, Math.ceil(resumeAt - now / 1000)))}</span>
+        <span>
+          {queued
+            ? t.pikpak.retryTurn(count)
+            : `${t.pikpak.retryWait(count, Math.max(0, Math.ceil(resumeAt - now / 1000)))} · `}
+          <span title={retry.reason}>{retryReason(retry, t)}</span>
+        </span>
       </div>
     </div>
   );

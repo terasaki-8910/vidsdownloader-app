@@ -3,7 +3,7 @@ import type { BrowserState, JobRow, Site, SiteProbeReport } from "../ipc/contrac
 import { ipc } from "../ipc";
 import { nextFrame } from "../lib/frame";
 import { errorMessage } from "../lib/url";
-import { selectedAccount } from "../lib/sites";
+import { PIKPAK_DOMAIN, selectedAccount } from "../lib/sites";
 import { useJobs } from "./JobsContext";
 
 const IDLE_BROWSER: BrowserState = {
@@ -57,7 +57,10 @@ interface SitesContextValue {
   showStartPage: () => Promise<void>;
   /** Opens the site's login page for the account; false when it could not. */
   startLogin: (siteId: number, accountId: number) => Promise<boolean>;
-  /** Saves the login and, if jobs were waiting for the site, retries them. */
+  /**
+   * Saves the login and retries the jobs that were waiting for the site; a PikPak login
+   * retries every PikPak job that stopped for a login.
+   */
   finishLogin: () => Promise<void>;
   cancelLogin: () => Promise<void>;
   /**
@@ -199,9 +202,17 @@ export function SitesProvider({ children }: { children: ReactNode }) {
 
   const retryWaiting = useCallback(
     async (siteId: number) => {
-      const ids = waitingJobs.current.get(siteId);
+      const ids = new Set(waitingJobs.current.get(siteId));
       waitingJobs.current.delete(siteId);
-      if (!ids) return;
+      // One PikPak login serves every share, so every PikPak row that stopped for a login
+      // goes on, including when the login was started from Settings or the share picker.
+      if (sitesRef.current.find((s) => s.id === siteId)?.domains.includes(PIKPAK_DOMAIN)) {
+        for (const job of jobsRef.current) {
+          if (job.state === "Failed" && job.error?.category === "LoginRequired" && job.details?.site === "PikPak") {
+            ids.add(job.id);
+          }
+        }
+      }
       for (const id of ids) {
         // A row retried by hand in the meantime is no longer failed; leave it.
         const job = jobsRef.current.find((j) => j.id === id);

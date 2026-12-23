@@ -31,7 +31,7 @@ import { errorMessage } from "../lib/url";
 import { usePikPak, type PikPakSession } from "../state/PikPakContext";
 import { useSettings } from "../state/SettingsContext";
 import { IconButton } from "./IconButton";
-import { PikPakFiles, type PikPakView, type ToggleFile } from "./PikPakFiles";
+import { PikPakFiles, SelectHead, type PikPakView, type ToggleFile } from "./PikPakFiles";
 import { PikPakPreview } from "./PikPakPreview";
 import styles from "./PikPakPicker.module.css";
 
@@ -127,6 +127,7 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
   );
   /** The files on screen, in the order they are shown. */
   const shown = useMemo(() => groups.flatMap((group) => group.files), [groups]);
+  const shownSize = useMemo(() => totalSize(shown), [shown]);
 
   const chosen = useMemo(() => files.filter((file) => selected.has(file.id)), [files, selected]);
   const chosenShown = useMemo(() => shown.filter((file) => selected.has(file.id)).length, [shown, selected]);
@@ -433,6 +434,18 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
         </>
       )}
 
+      {phase === "files" && shown.length > 0 && (
+        <div className={styles.selectAllRow}>
+          <SelectHead
+            label={groups.length > 1 ? t.pikpak.selectAllFolders : t.pikpak.selectAll}
+            count={shown.length}
+            chosen={chosenShown}
+            size={shownSize}
+            onSelect={(checked) => setMany(shown.map((file) => file.id), checked)}
+          />
+        </div>
+      )}
+
       <div className={styles.body} ref={bodyRef}>
         {phase === "files" &&
           (shown.length > 0 ? (
@@ -543,14 +556,6 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
             )}
           </div>
           <div className={styles.actions}>
-            <button
-              type="button"
-              className={styles.ghost}
-              disabled={chosenShown === shown.length}
-              onClick={() => setMany(shown.map((file) => file.id), true)}
-            >
-              {t.pikpak.selectAll}
-            </button>
             <button
               type="button"
               className={styles.ghost}

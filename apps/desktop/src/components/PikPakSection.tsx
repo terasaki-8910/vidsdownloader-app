@@ -1,15 +1,15 @@
 // Settings > PikPak: how many files and connections at once, what happens to the copy in the
 // user's own drive, and the app's PikPak login.
 import { useId } from "react";
-import type { PikPakSettings } from "../ipc/contract";
+import type { PikPakOwnCopies, PikPakSettings } from "../ipc/contract";
 import { useT } from "../i18n/I18nContext";
 import { usePikPak } from "../state/PikPakContext";
 import { useSettings } from "../state/SettingsContext";
-import { Switch } from "./Switch";
 import styles from "./SettingsView.module.css";
 
 const PARALLEL_FILES = [1, 2, 3, 4, 5];
 const CONNECTIONS = [1, 2, 3, 4, 5, 6, 7, 8];
+const OWN_COPIES: PikPakOwnCopies[] = ["keep", "trash", "delete"];
 /** All PikPak downloads together never open more than this. */
 const MAX_CONNECTIONS = 16;
 
@@ -18,7 +18,7 @@ export function PikPakSection({ onLogin }: { onLogin: () => void }) {
   const filesId = useId();
   const connectionsId = useId();
   const connectionsNoteId = useId();
-  const copiesLabelId = useId();
+  const copiesId = useId();
   const copiesNoteId = useId();
   const { settings, updateSettings } = useSettings();
   const { account, signOut } = usePikPak();
@@ -71,18 +71,24 @@ export function PikPakSection({ onLogin }: { onLogin: () => void }) {
       </div>
 
       <div className={styles.field}>
-        <div id={copiesLabelId} className={styles.fieldLabel}>
-          {text.removeCopies}
-        </div>
-        <Switch
-          checked={pikpak.removeCopies}
-          onChange={(removeCopies) => change({ removeCopies })}
-          label={text.removeCopies}
-          labelledBy={copiesLabelId}
-          describedBy={copiesNoteId}
-        />
+        <label htmlFor={copiesId} className={styles.fieldLabel}>
+          {text.ownCopies}
+        </label>
+        <select
+          id={copiesId}
+          className={styles.select}
+          value={pikpak.ownCopies}
+          aria-describedby={copiesNoteId}
+          onChange={(e) => change({ ownCopies: e.target.value as PikPakOwnCopies })}
+        >
+          {OWN_COPIES.map((value) => (
+            <option key={value} value={value}>
+              {text.ownCopiesOptions[value]}
+            </option>
+          ))}
+        </select>
         <p id={copiesNoteId} className={styles.note}>
-          {text.removeCopiesNote}
+          {text.ownCopiesNote}
         </p>
       </div>
 

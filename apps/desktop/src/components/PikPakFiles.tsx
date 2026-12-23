@@ -110,6 +110,44 @@ const FileEntry = memo(function FileEntry({ file, view, checked, onToggle, onEnl
   );
 });
 
+interface SelectHeadProps {
+  label: string;
+  /** Where the label alone does not say what the check does. */
+  accessibleName?: string;
+  title?: string;
+  count: number;
+  /** How many of the `count` files are selected. */
+  chosen: number;
+  size: number;
+  onSelect: (checked: boolean) => void;
+}
+
+/** One check for several files, with their count and size: a folder's heading, or all of them. */
+export function SelectHead({ label, accessibleName, title, count, chosen, size, onSelect }: SelectHeadProps) {
+  const t = useT();
+  const all = chosen === count;
+  return (
+    <div className={styles.groupHead}>
+      <label className={styles.groupLabel}>
+        <input
+          type="checkbox"
+          className={styles.groupCheck}
+          checked={all}
+          aria-label={accessibleName}
+          ref={(input) => {
+            if (input) input.indeterminate = !all && chosen > 0;
+          }}
+          onChange={() => onSelect(!all)}
+        />
+        <span className={styles.groupPath} title={title}>
+          {label}
+        </span>
+      </label>
+      <span className={styles.groupMeta}>{t.pikpak.groupMeta(count, formatByteSize(size))}</span>
+    </div>
+  );
+}
+
 interface PikPakFilesProps {
   groups: FolderGroup[];
   view: PikPakView;
@@ -131,7 +169,6 @@ export function PikPakFiles({ groups, view, selected, onToggle, onSelectMany, on
       {groups.map((group) => {
         const path = group.path.join(" / ");
         const chosen = group.files.filter((file) => selected.has(file.id)).length;
-        const all = chosen === group.files.length;
         return (
           <section
             key={group.key}
@@ -140,26 +177,15 @@ export function PikPakFiles({ groups, view, selected, onToggle, onSelectMany, on
             aria-label={path || undefined}
           >
             {group.path.length > 0 && (
-              <div className={styles.groupHead}>
-                <label className={styles.groupLabel}>
-                  <input
-                    type="checkbox"
-                    className={styles.groupCheck}
-                    checked={all}
-                    aria-label={t.pikpak.selectFolder(path)}
-                    ref={(input) => {
-                      if (input) input.indeterminate = !all && chosen > 0;
-                    }}
-                    onChange={() => onSelectMany(group.files.map((file) => file.id), !all)}
-                  />
-                  <span className={styles.groupPath} title={path}>
-                    {path}
-                  </span>
-                </label>
-                <span className={styles.groupMeta}>
-                  {t.pikpak.groupMeta(group.files.length, formatByteSize(totalSize(group.files)))}
-                </span>
-              </div>
+              <SelectHead
+                label={path}
+                accessibleName={t.pikpak.selectFolder(path)}
+                title={path}
+                count={group.files.length}
+                chosen={chosen}
+                size={totalSize(group.files)}
+                onSelect={(checked) => onSelectMany(group.files.map((file) => file.id), checked)}
+              />
             )}
             <div className={view === "list" ? styles.rows : styles.grid}>
               {group.files.map((file) => (
