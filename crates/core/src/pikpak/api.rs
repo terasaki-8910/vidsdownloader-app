@@ -15,7 +15,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use url::{Url, form_urlencoded};
 
-use super::copies::{Allowance, Copies, named_copy};
+use super::copies::{Allowance, Copies, DriveUse, named_copy};
 use super::listing::FolderPage;
 use super::sign::{CLIENT_ID, CLIENT_VERSION, PACKAGE_NAME, captcha_sign};
 use super::{PikPakError, PikPakItem};
@@ -284,6 +284,8 @@ pub struct PikPakClient {
     /// Held while copies are removed, which one thread at a time does for all.
     pub(super) removing: Mutex<()>,
     pub(super) allowance: Mutex<Option<Allowance>>,
+    /// The drive as it was last, briefly kept for the files of a queue.
+    pub(super) drive: Mutex<Option<DriveUse>>,
     agent: ureq::Agent,
     /// Follows redirects, which the API requests must not.
     media_agent: ureq::Agent,
@@ -321,6 +323,7 @@ impl PikPakClient {
             copies,
             removing: Mutex::new(()),
             allowance: Mutex::default(),
+            drive: Mutex::default(),
             agent: agent(0),
             media_agent: agent(5),
             tick: Duration::from_secs(1),

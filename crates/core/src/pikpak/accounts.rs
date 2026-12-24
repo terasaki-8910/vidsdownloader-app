@@ -4,18 +4,21 @@
 //! order takes over, but not before every download from the one before has ended.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
 use super::api::lock;
 use super::copies::Copies;
-use super::job::{Grant, LinkSource, limit_day};
+use super::job::{Grant, LinkSource, Room, limit_day};
 use super::{OwnCopies, PikPakClient, PikPakError, PikPakItem};
 use crate::cookie_jar::unix_now;
 use crate::queue::CancelToken;
+
+/// How often a file looks whether another one is done asking for a link.
+const ASKING_PAUSE: Duration = Duration::from_millis(50);
 
 /// How long, in ticks, an account that refused a file for its limit is not asked for one of
 /// that size again. The files of a queue all ask at the same time.
@@ -47,9 +50,21 @@ struct State {
     list: Vec<Account>,
     /// The account that gave the last link.
     current: Option<i64>,
-    /// Links in use, by account. Holds an account that was removed for as long as a download
-    /// uses it.
-    claims: HashMap<i64, usize>,
+    /// Links that are asked for or in use. Holds an account that was removed for as long as a
+    /// download uses it.
+    claims: Vec<Use>,
+    /// The accounts whose drive had no room for a copy when last asked.
+    full: HashSet<i64>,
+}
+
+/// A link of an account that is asked for or in use.
+#[derive(Clone, PartialEq, Eq)]
+struct Use {
+    account: i64,
+    share_id: String,
+    file_id: String,
+    /// There is a link, and a download that will come to an end.
+    downloading: bool,
 }
 
 #[derive(Clone)]
@@ -71,28 +86,39 @@ struct Spent {
 /// Counts a link among those in use of its account.
 pub(super) struct Claim {
     state: Arc<Mutex<State>>,
-    id: i64,
+    entry: Use,
+}
+
+impl Claim {
+    fn has_link(&mut self) {
+        let mut state = lock(&self.state);
+        if let Some(entry) = state.claims.iter_mut().find(|entry| **entry == self.entry) {
+            entry.downloading = true;
+        }
+        self.entry.downloading = true;
+    }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
         let mut state = lock(&self.state);
-        if let Some(count) = state.claims.get_mut(&self.id) {
-            *count -= 1;
-            if *count == 0 {
-                state.claims.remove(&self.id);
-            }
+        if let Some(at) = state.claims.iter().position(|entry| *entry == self.entry) {
+            state.claims.swap_remove(at);
         }
     }
 }
 
 impl Account {
+    /// Whether PikPak's last word today on a file of this size was that it is too much.
+    fn is_at_limit(&self, size: u64) -> bool {
+        self.spent
+            .is_some_and(|spent| size >= spent.size && spent.day == limit_day(unix_now()))
+    }
+
+    /// The same, and it is too early to ask again.
     fn is_spent(&self, size: u64) -> bool {
-        self.spent.is_some_and(|spent| {
-            size >= spent.size
-                && spent.day == limit_day(unix_now())
-                && spent.at.elapsed() < self.client.tick * SPENT_TICKS
-        })
+        let lately = |spent: Spent| spent.at.elapsed() < self.client.tick * SPENT_TICKS;
+        self.is_at_limit(size) && self.spent.is_some_and(lately)
     }
 }
 
@@ -105,8 +131,8 @@ impl State {
                 .any(|account| account.id == *id && account.client.signed_in())
         };
         self.claims
-            .keys()
-            .copied()
+            .iter()
+            .map(|claim| claim.account)
             .find(signed_in)
             .or(self.current.filter(signed_in))
             .or_else(|| {
@@ -298,16 +324,66 @@ impl Accounts {
         accounts
     }
 
-    /// Takes the account for a link, unless downloads still run from another one.
-    fn claim(&self, id: i64) -> Result<Claim, PikPakError> {
-        let mut state = lock(&self.state);
-        if state.claims.keys().any(|other| *other != id) {
-            return Err(PikPakError::AccountInUse);
-        }
-        *state.claims.entry(id).or_default() += 1;
+    /// Takes the account for a link, unless downloads still run from another one. A file that
+    /// only asks another account for a link is done soon, and is waited for.
+    pub(super) fn claim(
+        &self,
+        id: i64,
+        item: &PikPakItem,
+        cancel: &CancelToken,
+    ) -> Result<Claim, PikPakError> {
+        let mut state = loop {
+            let state = lock(&self.state);
+            let others = || state.claims.iter().filter(|other| other.account != id);
+            if others().next().is_none() {
+                break state;
+            }
+            if others().any(|other| other.downloading) {
+                return Err(PikPakError::AccountInUse);
+            }
+            if cancel.is_cancelled() {
+                return Err(PikPakError::Canceled);
+            }
+            drop(state);
+            std::thread::sleep(ASKING_PAUSE);
+        };
+        let entry = Use {
+            account: id,
+            share_id: item.share_id.clone(),
+            file_id: item.file_id.clone(),
+            downloading: false,
+        };
+        state.claims.push(entry.clone());
         Ok(Claim {
             state: Arc::clone(&self.state),
-            id,
+            entry,
+        })
+    }
+
+    /// What a file waits for that found another account in use: the end of the limit, or room
+    /// in a drive if no account is at its limit.
+    pub(super) fn in_use(&self, item: &PikPakItem) -> PikPakError {
+        let accounts = self.signed_in();
+        let limit = accounts
+            .iter()
+            .any(|account| self.is_at_limit(account.id, item));
+        if limit || lock(&self.state).full.is_empty() {
+            PikPakError::AccountInUse
+        } else {
+            PikPakError::DriveFull
+        }
+    }
+
+    /// Gives up a copy in the account's drive that nothing downloads from: its file can get
+    /// another one when it has its turn. Whether there was one.
+    fn give_up_a_copy(&self, client: &PikPakClient) -> bool {
+        // Locked throughout: from its claim on, a file may count on the copy.
+        let state = lock(&self.state);
+        self.copies.give_up_one(&client.user_id(), |share, file| {
+            state
+                .claims
+                .iter()
+                .any(|claim| claim.share_id == share && claim.file_id == file)
         })
     }
 
@@ -316,6 +392,23 @@ impl Accounts {
             .find(account.id)
             .is_some_and(|account| account.is_spent(item.size));
         spent && !account.client.has_copy(item)
+    }
+
+    fn is_at_limit(&self, id: i64, item: &PikPakItem) -> bool {
+        lock(&self.state)
+            .find(id)
+            .is_some_and(|account| account.is_at_limit(item.size))
+    }
+
+    /// The account gave a link, so what is remembered of it no longer holds.
+    fn set_well(&self, id: i64, item: &PikPakItem) {
+        let mut state = lock(&self.state);
+        state.full.remove(&id);
+        if let Some(account) = state.find(id)
+            && account.is_at_limit(item.size)
+        {
+            account.spent = None;
+        }
     }
 
     fn set_spent(&self, id: i64, size: u64) {
@@ -347,6 +440,7 @@ impl LinkSource for Accounts {
         }
         let several = accounts.len() > 1;
         let mut asked = Vec::new();
+        let mut full = false;
         let mut said = "PikPak refused a file of this size a moment ago".to_owned();
         // First the accounts that are not known to have too little left. How much PikPak wants
         // to be left is not known, so if there is none, all are asked.
@@ -363,10 +457,24 @@ impl LinkSource for Accounts {
                 {
                     continue;
                 }
-                let claim = self.claim(account.id)?;
+                // The rest of a queue need not ask for a copy to learn this again.
+                let was_full = lock(&self.state).full.contains(&account.id);
+                if was_full && !client.has_copy(item) && client.is_crowded(item, cancel) {
+                    asked.push(account.id);
+                    full = true;
+                    continue;
+                }
+                let mut claim = match self.claim(account.id, item, cancel) {
+                    // It is the room in the other drive that is waited for.
+                    Err(PikPakError::AccountInUse) if full => return Err(PikPakError::DriveFull),
+                    Err(PikPakError::AccountInUse) => return Err(self.in_use(item)),
+                    claim => claim?,
+                };
                 asked.push(account.id);
                 match client.link(item, cancel) {
                     Ok(link) => {
+                        claim.has_link();
+                        self.set_well(account.id, item);
                         self.copies.release(item, Some(&client.user_id()));
                         self.set_current(account.id);
                         return Ok(Grant {
@@ -379,13 +487,20 @@ impl LinkSource for Accounts {
                         self.set_spent(account.id, item.size);
                         said = reason;
                     }
+                    // Another drive may have room.
+                    Err(PikPakError::DriveFull) => {
+                        lock(&self.state).full.insert(account.id);
+                        full = true;
+                    }
                     // Without a login it is no longer one of the accounts to use.
                     Err(PikPakError::LoginExpired) if several => {}
                     Err(error) => return Err(error),
                 }
             }
         }
-        if accounts.iter().any(|account| account.client.signed_in()) {
+        if full {
+            Err(PikPakError::DriveFull)
+        } else if accounts.iter().any(|account| account.client.signed_in()) {
             Err(PikPakError::DailyLimit(said))
         } else {
             Err(PikPakError::LoginExpired)
@@ -400,11 +515,33 @@ impl LinkSource for Accounts {
         self.remove_copies(how).map(|_| ())
     }
 
-    fn make_room(&self, how: OwnCopies) -> bool {
-        // The drive that was found full is that of the account in use.
-        self.current()
-            .remove_copies(how)
-            .is_ok_and(|removed| removed > 0)
+    fn make_room(&self, item: &PikPakItem, how: OwnCopies) -> Room {
+        let accounts = self.candidates(item);
+        for account in &accounts {
+            if !lock(&self.state).full.contains(&account.id) {
+                continue;
+            }
+            let client = &account.client;
+            let removed = || client.remove_copies(how).is_ok_and(|removed| removed > 0);
+            let made = removed()
+                // For a file that is larger than the drive nothing is given up.
+                || (client.could_hold(item) && self.give_up_a_copy(client) && removed());
+            if made {
+                lock(&self.state).full.remove(&account.id);
+                return Room::Made;
+            }
+        }
+        // Also a file that only asks for its link yet may be the one that took the room.
+        if !lock(&self.state).claims.is_empty() {
+            Room::Later
+        } else if accounts
+            .iter()
+            .any(|account| self.is_at_limit(account.id, item))
+        {
+            Room::AfterLimit
+        } else {
+            Room::None
+        }
     }
 
     fn offers(&self) -> Option<watch::Receiver<()>> {

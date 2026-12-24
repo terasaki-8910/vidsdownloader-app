@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use super::super::Accounts;
 use super::super::FileKind;
-use super::super::copies_tests::FakeDrive;
+use super::super::copies_tests::{FakeDrive, NAMES};
 use super::*;
 use crate::args::{Cookies, Embed, Preset};
 use crate::comments::AssSettings;
@@ -28,12 +28,17 @@ struct FakeLinks {
     asked: AtomicUsize,
     /// Copies let go of, and what was to happen to them.
     let_go: Mutex<Vec<(String, OwnCopies)>>,
+    /// The copies links were handed out for.
+    given: Mutex<Vec<String>>,
 }
 
 impl LinkSource for FakeLinks {
     fn link(&self, item: &PikPakItem, _: &CancelToken) -> Result<Grant, PikPakError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        (self.next.lock().unwrap())(item).map(Grant::from)
+        let link = (self.next.lock().unwrap())(item)?;
+        let copy = link.own_file_id.clone();
+        self.given.lock().unwrap().extend(copy);
+        Ok(link.into())
     }
 
     fn let_go(&self, item: &PikPakItem, how: OwnCopies) -> Result<(), PikPakError> {
@@ -42,8 +47,14 @@ impl LinkSource for FakeLinks {
         Ok(())
     }
 
-    fn make_room(&self, _: OwnCopies) -> bool {
-        false
+    fn make_room(&self, _: &PikPakItem, _: OwnCopies) -> Room {
+        let gone = self.let_go.lock().unwrap();
+        let there = |id: &String| !gone.iter().any(|(copy, _)| copy == id);
+        if self.given.lock().unwrap().iter().any(there) {
+            Room::Later
+        } else {
+            Room::None
+        }
     }
 
     fn offers(&self) -> Option<watch::Receiver<()>> {
@@ -103,6 +114,7 @@ impl World {
             next: Mutex::new(Box::new(links)),
             asked: AtomicUsize::new(0),
             let_go: Mutex::default(),
+            given: Mutex::default(),
         });
         let source = Arc::clone(&links) as Arc<dyn LinkSource>;
         Self::with_source(dir, store, source, links, SHORT_DAY)
@@ -201,7 +213,11 @@ impl World {
             if reached(&job) {
                 return job;
             }
-            assert!(Instant::now() < end, "the job stayed at {job:?}");
+            let said = || -> Vec<_> {
+                let log = self.log(id).into_iter();
+                log.map(|entry| (entry.kind, entry.message)).collect()
+            };
+            assert!(Instant::now() < end, "stayed at {job:?}: {:?}", said());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -912,7 +928,7 @@ async fn a_full_drive_ends_the_job_when_copies_stay() {
     let id = world.enqueue(item("one", &data));
     let job = world.ended(id).await;
     assert_eq!(failure_of(&job).category, ErrorCategory::DriveFull);
-    assert_eq!(world.asked(), MAX_STUCK as usize);
+    assert_eq!(world.asked(), MAX_WITHOUT_ROOM as usize);
 }
 
 /// Jobs that download from copies in a stand-in drive.
@@ -921,6 +937,7 @@ fn world_of(accounts: Arc<Accounts>, limit_wait: fn(i64, u32) -> Duration) -> Wo
         next: Mutex::new(Box::new(|_| unreachable!())),
         asked: AtomicUsize::new(0),
         let_go: Mutex::default(),
+        given: Mutex::default(),
     });
     let world = World::with_source(
         tempfile::tempdir().unwrap(),
@@ -1156,11 +1173,13 @@ async fn a_file_waiting_for_the_limit_can_be_canceled_and_does_not_hold_up_other
             })),
             asked: AtomicUsize::new(0),
             let_go: Mutex::default(),
+            given: Mutex::default(),
         }),
         Arc::new(FakeLinks {
             next: Mutex::new(Box::new(|_| unreachable!())),
             asked: AtomicUsize::new(0),
             let_go: Mutex::default(),
+            given: Mutex::default(),
         }),
         REAL_DAY,
     );
@@ -1194,4 +1213,172 @@ fn the_wait_for_the_limit_ends_when_pikpaks_day_starts() {
     // Never past the start of a day.
     assert_eq!(limit_wait(midnight - 5 * MINUTE, 4), 7 * MINUTE);
     assert_eq!(limit_day(midnight), limit_day(midnight - 1) + 1);
+}
+
+/// 2026-12-24: with five accounts every row waited for room in the drive, for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_drive_leads_to_the_next_account() {
+    let data = content(2 * MIB);
+    let two = two_accounts(&data, u64::MAX, Duration::ZERO);
+    let size = data.len() as u64;
+    // Files of the user's own, which the app must not touch.
+    two.drives[0]
+        .state
+        .lock()
+        .unwrap()
+        .occupy(8 * size + size / 2);
+    let world = world_of(Arc::clone(&two.accounts), REAL_DAY);
+    let ids: Vec<JobId> = (0..4)
+        .map(|n| world.enqueue(item(&format!("file{n}"), &data)))
+        .collect();
+    for id in &ids {
+        let job = world.ended(*id).await;
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        assert_eq!(TwoAccounts::names(&world, *id), ["second"]);
+    }
+    assert_eq!(two.drives.each_ref().map(FakeDrive::left_over), [1, 0]);
+}
+
+/// PikPak deletes a copy a while after it was asked to. With another account at its limit, that
+/// must not be taken for a reason to wait until the next day.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_that_is_full_for_a_moment_is_asked_again_before_the_next_day() {
+    let data = content(MIB);
+    let two = two_accounts(&data, u64::MAX, Duration::ZERO);
+    two.drives[0].state.lock().unwrap().allowance = 0;
+    two.drives[1].state.lock().unwrap().crowded = 3;
+    let world = world_of(Arc::clone(&two.accounts), REAL_DAY);
+    let id = world.enqueue(item("file", &data));
+    let job = world.ended(id).await;
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(TwoAccounts::names(&world, id), ["second"]);
+}
+
+/// Files that wait for room must not take each other for downloads that will give some back.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_all_wait_for_room_do_not_wait_for_each_other() {
+    let data = content(MIB);
+    let size = data.len() as u64;
+    let drive = FakeDrive::new(3 * size, 100 * size, size, "https://dl.example");
+    drive.state.lock().unwrap().occupy(3 * size);
+    let world = world_of(Arc::new(drive.client()), SHORT_DAY);
+    let ids: Vec<JobId> = (0..4)
+        .map(|n| {
+            // Each had a copy once, in a drive that was emptied since.
+            world.enqueue(PikPakItem {
+                own_file_id: Some(format!("VOlong_gone{n}")),
+                own_copied_at: Some(1_700_000_000),
+                ..item(&format!("file{n}"), &data)
+            })
+        })
+        .collect();
+    for id in ids {
+        let job = world.ended(id).await;
+        assert_eq!(failure_of(&job).category, ErrorCategory::DriveFull);
+    }
+    assert_eq!(drive.left_over(), 1);
+}
+
+/// The copies of files that failed or have not had their turn yet are worth less than going on.
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_nobody_downloads_from_make_room() {
+    let data = content(MIB);
+    let served = Arc::clone(&data);
+    let server = Server::start(move |request: &Request| Answer::range(&served, request.range));
+    let size = data.len() as u64;
+    let drive = FakeDrive::new(2 * size, 100 * size, size, &server.url);
+    let accounts = Arc::new(drive.client());
+    for n in 0..2 {
+        let left = item(&format!("left{n}"), &data);
+        accounts.link(&left, &CancelToken::new()).unwrap();
+    }
+    assert_eq!(drive.left_over(), 2);
+    let world = world_of(accounts, SHORT_DAY);
+    // The rows of the first two failed; the user tries them again later.
+    for names in [["new0", "new1", "new2"].as_slice(), &["left0", "left1"]] {
+        let ids: Vec<JobId> = names
+            .iter()
+            .map(|name| world.enqueue(item(name, &data)))
+            .collect();
+        for id in ids {
+            let job = world.ended(id).await;
+            assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        }
+    }
+    assert_eq!(drive.left_over(), 0);
+}
+
+/// Five accounts with a drive each that has room for two files.
+fn five_accounts(size: u64, url: &str) -> ([FakeDrive; 5], Arc<Accounts>) {
+    let drives = NAMES.map(|_| FakeDrive::new(2 * size, 100 * size, size, url));
+    let accounts = Arc::new(FakeDrive::accounts(drives.each_ref()));
+    (drives, accounts)
+}
+
+/// The user's report of 2026-12-24 as a whole: rows from the days before, drives that are full
+/// for several reasons, and an account at its limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_gets_through_five_accounts_with_crowded_drives() {
+    let data = content(MIB);
+    let served = Arc::clone(&data);
+    let server = Server::start(move |request: &Request| Answer::range(&served, request.range));
+    let size = data.len() as u64;
+    let (drives, accounts) = five_accounts(size, &server.url);
+    let with = |n: usize| drives[n].state.lock().unwrap();
+    with(0).occupy(2 * size);
+    for n in 0..2 {
+        let left = item(&format!("left{n}"), &data);
+        accounts.link(&left, &CancelToken::new()).unwrap();
+    }
+    assert_eq!(drives.each_ref().map(FakeDrive::left_over), [1, 2, 0, 0, 0]);
+    with(2).allowance = 0;
+    with(3).allowance = 3 * size + size / 2;
+    with(4).occupy(size);
+
+    let world = world_of(accounts, REAL_DAY);
+    let ids: Vec<JobId> = (0..10)
+        .map(|n| {
+            world.enqueue(PikPakItem {
+                own_file_id: Some(format!("VOlong_gone{n}")),
+                own_copied_at: Some(1_700_000_000),
+                ..item(&format!("file{n}"), &data)
+            })
+        })
+        .collect();
+    for id in ids {
+        let job = world.ended(id).await;
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        assert!(std::fs::read(job.outcome.unwrap().output_path.unwrap()).unwrap() == *data);
+    }
+    // The user's own files are all there, and nothing of the app's but what had no need to go.
+    let left = drives.each_ref().map(FakeDrive::left_over);
+    assert!(
+        left[0] == 1 && left[1] <= 2 && left[2..] == [0, 0, 1],
+        "{left:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_every_other_drive_full_the_limit_of_the_last_account_is_waited_for() {
+    let data = content(MIB);
+    let served = Arc::clone(&data);
+    let server = Server::start(move |request: &Request| Answer::range(&served, request.range));
+    let size = data.len() as u64;
+    let (drives, accounts) = five_accounts(size, &server.url);
+    for drive in &drives[..4] {
+        drive.state.lock().unwrap().occupy(2 * size);
+    }
+    drives[4].state.lock().unwrap().allowance = 0;
+    let world = world_of(accounts, REAL_DAY);
+    let ids = ["one", "two", "three"].map(|name| world.enqueue(item(name, &data)));
+    for id in ids {
+        let limit = |retry: &RetryWait| retry.category == ErrorCategory::DailyLimit;
+        world
+            .until(id, |job| job.retry.as_ref().is_some_and(limit))
+            .await;
+    }
+    for id in ids {
+        world.queue.cancel(id).unwrap();
+        world.ended(id).await;
+    }
 }

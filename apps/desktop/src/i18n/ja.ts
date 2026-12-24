@@ -162,7 +162,7 @@ export const ja: Translations = {
     ExtractorBroken: "サイトの仕様変更に対応できていません",
     Network: "通信エラーが発生しました",
     Postprocess: "後処理に失敗しました",
-    DriveFull: "PikPakのドライブに空きがありません（設定のPikPakで、保存後のコピーを削除できます）",
+    DriveFull: "PikPakのドライブに空きがありません（ごみ箱も空にしてください。設定のPikPakで、保存後のコピーを削除できます）",
     DailyLimit: "PikPakのダウンロード上限に達しました（1日の上限は日本時間の午前1時ごろに戻ります）",
     DiskFull: "保存先の空き容量が足りません",
     Unknown: "不明なエラーが発生しました",

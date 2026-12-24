@@ -165,7 +165,7 @@ export const en: Translations = {
     ExtractorBroken: "The site's layout changed; not yet supported",
     Network: "A network error occurred",
     Postprocess: "Post-processing failed",
-    DriveFull: "Your PikPak drive is full (Settings > PikPak can delete the copies once saved)",
+    DriveFull: "Your PikPak drive is full (empty its trash too; Settings > PikPak can delete the copies once saved)",
     DailyLimit: "Your PikPak account's download limit is reached (the daily limit resets around 0:00 Singapore time)",
     DiskFull: "Not enough free space in the destination",
     Unknown: "An unknown error occurred",

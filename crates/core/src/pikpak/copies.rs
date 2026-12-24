@@ -5,6 +5,7 @@
 //! one is therefore on a list from the moment it is asked for until it is known to be gone, and
 //! a file whose copy exists never gets a second one.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,12 +28,16 @@ const CLOCK_DIFFERENCE_S: i64 = 10 * 60;
 const LINK_TICKS: u32 = 10;
 /// An answer about a copy that cannot be read is taken for a hiccup while the copy is this new.
 const NEW_COPY_S: i64 = 10 * 60;
+/// A copy PikPak has not finished after this long will never be there.
+const NEVER_MADE_S: i64 = 24 * 60 * 60;
 /// How long, in ticks, each request to remove a copy is given before it is sent again.
 const REMOVAL_TICKS: [u32; 3] = [4, 5, 6];
 /// With less than this left of today's allowance no copy is made.
 const WORTH_A_COPY: u64 = 1024 * 1024;
 /// How long an answer about the allowance is used, in ticks.
 const ALLOWANCE_TICKS: u32 = 60;
+/// The same for how full the drive is, which changes with every copy.
+const DRIVE_TICKS: u32 = 4;
 /// Entries that can never be settled must not add up.
 const MAX_COPIES: usize = 500;
 const TRANSFER_QUERY: [(&str, &str); 2] = [("type", "transfer"), ("limit", "200")];
@@ -66,8 +71,12 @@ impl OwnCopy {
     }
 
     fn is_new(&self) -> bool {
+        self.is_younger_than(NEW_COPY_S)
+    }
+
+    fn is_younger_than(&self, seconds: i64) -> bool {
         self.asked_at
-            .is_some_and(|at| unix_now() < at.saturating_add(NEW_COPY_S))
+            .is_some_and(|at| unix_now() < at.saturating_add(seconds))
     }
 
     /// Whether the drive's `file` is this copy and not a file of the user's: PikPak notes on
@@ -94,6 +103,9 @@ pub trait CopyStore: Send + Sync {
 /// clients.
 pub struct Copies {
     list: Mutex<Vec<OwnCopy>>,
+    /// Ids of copies that were on the list in this run and are gone. Downloads may still
+    /// remember them.
+    gone: Mutex<HashSet<String>>,
     store: Arc<dyn CopyStore>,
 }
 
@@ -101,6 +113,7 @@ impl Copies {
     pub fn new(store: Arc<dyn CopyStore>) -> Arc<Self> {
         Arc::new(Self {
             list: Mutex::new(store.load()),
+            gone: Mutex::default(),
             store,
         })
     }
@@ -140,13 +153,38 @@ impl Copies {
         });
     }
 
+    /// Says that the oldest copy in the drive of `user_id` whose file is not `busy` is of no
+    /// more use. Whether there was one.
+    pub(super) fn give_up_one(&self, user_id: &str, busy: impl Fn(&str, &str) -> bool) -> bool {
+        let mut found = false;
+        self.change(|copies| {
+            let oldest = copies
+                .iter_mut()
+                .filter(|copy| {
+                    !copy.done && copy.user_id == user_id && !busy(&copy.share_id, &copy.file_id)
+                })
+                .min_by_key(|copy| copy.asked_at);
+            if let Some(copy) = oldest {
+                copy.done = true;
+                found = true;
+            }
+        });
+        found
+    }
+
     /// Forgets the copies no download needs: they stay in the drives, as the user chose.
     pub(super) fn leave_there(&self) {
         self.change(|copies| copies.retain(|copy| !copy.done));
     }
 
     fn forget(&self, key: u64) {
-        self.change(|copies| copies.retain(|copy| copy.key != key));
+        let mut id = None;
+        self.change(|copies| {
+            if let Some(at) = copies.iter().position(|copy| copy.key == key) {
+                id = copies.remove(at).id;
+            }
+        });
+        lock(&self.gone).extend(id);
     }
 
     fn change_one(&self, key: u64, change: impl FnOnce(&mut OwnCopy)) {
@@ -198,6 +236,13 @@ pub(super) struct Allowance {
     at: Instant,
 }
 
+/// How much an account's drive holds and could hold, and when it was asked for.
+pub(super) struct DriveUse {
+    user_id: String,
+    bytes: (Option<u64>, Option<u64>),
+    at: Instant,
+}
+
 impl PikPakClient {
     /// The download link of the copy the app has of the item's file. `None` when there is no
     /// copy, or none that can still be used.
@@ -212,9 +257,16 @@ impl PikPakClient {
             };
             let id = match &copy.id {
                 Some(id) => id.clone(),
-                None => match self.finished_copy(&copy, TASK_TICKS, cancel)? {
-                    Some(id) => id,
-                    None => continue,
+                None => match self.finished_copy(&copy, TASK_TICKS, cancel) {
+                    Ok(Some(id)) => id,
+                    Ok(None) => continue,
+                    // Asked for long ago: another one is made. Should this one come after all,
+                    // it is removed.
+                    Err(error) if took_too_long(&error) && !copy.is_new() => {
+                        self.copies.change_one(copy.key, |copy| copy.done = true);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 },
             };
             let mut ticks = 0;
@@ -361,37 +413,49 @@ impl PikPakClient {
                 preview_bytes: None,
             });
         }
-        for (removed, copy) in done.iter().enumerate() {
-            if let Err(error) = self.remove_copy(copy, how) {
-                self.copies.change(|copies| {
-                    if let Some(at) = copies.iter().position(|entry| entry.key == copy.key) {
-                        copies[..=at].rotate_right(1);
-                    }
-                });
-                return if removed == 0 {
-                    Err(error)
-                } else {
-                    Ok(removed)
-                };
+        let mut removed = 0;
+        for copy in &done {
+            match self.remove_copy(copy, how) {
+                Ok(was_there) => removed += usize::from(was_there),
+                Err(error) => {
+                    self.copies.change(|copies| {
+                        if let Some(at) = copies.iter().position(|entry| entry.key == copy.key) {
+                            copies[..=at].rotate_right(1);
+                        }
+                    });
+                    return if removed == 0 {
+                        Err(error)
+                    } else {
+                        Ok(removed)
+                    };
+                }
             }
         }
-        Ok(done.len())
+        Ok(removed)
     }
 
-    fn remove_copy(&self, copy: &OwnCopy, how: OwnCopies) -> Result<(), PikPakError> {
+    /// Whether the copy was there and is gone now.
+    fn remove_copy(&self, copy: &OwnCopy, how: OwnCopies) -> Result<bool, PikPakError> {
         let cancel = CancelToken::new();
         let id = match &copy.id {
             Some(id) => id.clone(),
             // Canceled while PikPak was still copying.
-            None => match self.finished_copy(copy, 1, &cancel)? {
-                Some(id) => id,
-                None => return Ok(()),
+            None => match self.finished_copy(copy, 1, &cancel) {
+                Ok(Some(id)) => id,
+                Ok(None) => return Ok(false),
+                Err(error) => {
+                    if took_too_long(&error) && !copy.is_younger_than(NEVER_MADE_S) {
+                        self.copies.forget(copy.key);
+                    }
+                    return Err(error);
+                }
             },
         };
         let path = match how {
             OwnCopies::Delete => "/drive/v1/files:batchDelete",
             OwnCopies::Trash | OwnCopies::Keep => "/drive/v1/files:batchTrash",
         };
+        let mut was_there = false;
         let mut accepted = false;
         let mut refusal = None;
         let mut requests = REMOVAL_TICKS.into_iter();
@@ -402,14 +466,14 @@ impl PikPakClient {
                 Ok(OwnFile::Trashed) if how == OwnCopies::Trash => break,
                 // Without a task it is not certain that the app made what the user trashed.
                 Ok(OwnFile::Trashed) if copy.task_id.is_none() && !accepted => break,
-                Ok(OwnFile::Trashed) => {}
+                Ok(OwnFile::Trashed) => was_there = true,
                 Ok(OwnFile::There(file)) if !copy.matches(&file) => {
                     self.copies.forget(copy.key);
                     return Err(PikPakError::BadAnswer(
                         "the file on the drive is not the app's copy; it was left alone".to_owned(),
                     ));
                 }
-                Ok(OwnFile::There(_)) => {}
+                Ok(OwnFile::There(_)) => was_there = true,
                 // A deleted file may be described in words this module does not know.
                 Err(error) if accepted && refuses_the_file(&error) => break,
                 Err(error) => return Err(error),
@@ -430,7 +494,7 @@ impl PikPakClient {
             ticks -= 1;
         }
         self.copies.forget(copy.key);
-        Ok(())
+        Ok(was_there)
     }
 
     /// The id of a copy that was asked for but not named yet, waiting for its task to end.
@@ -589,6 +653,45 @@ impl PikPakClient {
             .is_some_and(|left| left < item.size)
     }
 
+    /// Whether the account's drive is not known to be too small for the whole file.
+    pub(super) fn could_hold(&self, item: &PikPakItem) -> bool {
+        let (_, limit) = self.drive_use(&CancelToken::new());
+        limit.is_none_or(|limit| limit >= item.size)
+    }
+
+    /// Whether the drive is known to have too little room for the file at the moment.
+    pub(super) fn is_crowded(&self, item: &PikPakItem, cancel: &CancelToken) -> bool {
+        match self.drive_use(cancel) {
+            (Some(used), Some(limit)) => used.saturating_add(item.size) > limit,
+            _ => false,
+        }
+    }
+
+    /// What the drive holds and could hold, in bytes, where PikPak says so.
+    fn drive_use(&self, cancel: &CancelToken) -> (Option<u64>, Option<u64>) {
+        let user_id = self.user_id();
+        let mut known = lock(&self.drive);
+        if let Some(drive) = &*known
+            && drive.user_id == user_id
+            && drive.at.elapsed() < self.tick * DRIVE_TICKS
+        {
+            return drive.bytes;
+        }
+        let about = self
+            .call(Call::get("/drive/v1/about", &[]), cancel)
+            .unwrap_or_default();
+        let bytes = (
+            flag_u64(&about["quota"]["usage"]),
+            drive_limit(&about["quota"]),
+        );
+        *known = Some(DriveUse {
+            user_id,
+            bytes,
+            at: Instant::now(),
+        });
+        bytes
+    }
+
     /// Asks PikPak what the account has left.
     pub fn quota(&self) -> Result<Quota, PikPakError> {
         let cancel = CancelToken::new();
@@ -604,7 +707,7 @@ impl PikPakClient {
             download_limit: limit.as_ref().map(|limit| limit.total),
             daily: limit.is_some_and(|limit| limit.daily),
             drive_used: flag_u64(&drive["usage"]),
-            drive_limit: flag_u64(&drive["limit"]).filter(|limit| *limit > 0),
+            drive_limit: drive_limit(drive),
         })
     }
 
@@ -634,6 +737,9 @@ impl PikPakClient {
         let Some(id) = &item.own_file_id else {
             return;
         };
+        if lock(&self.copies.gone).contains(id) {
+            return;
+        }
         let new = {
             let (user_id, copies) = (self.user_id(), lock(&self.copies.list));
             let known = copies
@@ -679,6 +785,11 @@ impl PikPakClient {
     }
 }
 
+/// How much a drive holds, from PikPak's description of it.
+fn drive_limit(quota: &Value) -> Option<u64> {
+    flag_u64(&quota["limit"]).filter(|limit| *limit > 0)
+}
+
 /// The limit on an account's downloads that is reached first.
 struct TransferLimit {
     left: u64,
@@ -713,6 +824,11 @@ pub(super) fn named_copy(trace: &Value, file_id: &str) -> Option<String> {
 fn refuses_the_file(error: &PikPakError) -> bool {
     matches!(error, PikPakError::Api { status: 400..=499, error, .. }
         if !error.contains("captcha") && !error.contains("auth"))
+}
+
+/// Whether PikPak was not done with a copy after the time it is given.
+fn took_too_long(error: &PikPakError) -> bool {
+    matches!(error, PikPakError::Api { status: 0, error, .. } if error == TASK_TIMEOUT)
 }
 
 /// Whether PikPak keeps the original's link back for lack of allowance.

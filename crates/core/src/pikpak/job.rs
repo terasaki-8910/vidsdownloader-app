@@ -2,7 +2,7 @@
 //! trying can help, check the content, record it.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -44,6 +44,9 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_BYTES: u64 = 1024 * 1024;
 /// Failures of a kind that time alone rarely mends end the job after this many in a row.
 const MAX_STUCK: u32 = 8;
+/// The same when no drive has room and nothing of the app's is in the way: only the user can
+/// make some, but PikPak may take a moment to count what was just deleted.
+const MAX_WITHOUT_ROOM: u32 = 4;
 /// Complete downloads whose content does not match before the job gives up.
 const MAX_MISMATCHES: u32 = 3;
 /// Connections of all PikPak files together.
@@ -72,10 +75,23 @@ pub trait LinkSource: Send + Sync + 'static {
     /// The file is saved: the copy the app made of it on the user's drive has served its
     /// purpose, and `how` says what happens to it.
     fn let_go(&self, item: &PikPakItem, how: OwnCopies) -> Result<(), PikPakError>;
-    /// Tries again to remove copies that have served their purpose. Whether any is gone now.
-    fn make_room(&self, how: OwnCopies) -> bool;
+    /// No drive had room for a copy of the file: removes copies nothing downloads from.
+    fn make_room(&self, item: &PikPakItem, how: OwnCopies) -> Room;
     /// Tells when a file that waits for the limit to end should ask again at once.
     fn offers(&self) -> Option<watch::Receiver<()>>;
+}
+
+/// What a file can hope for that no drive has room for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    /// A copy was removed.
+    Made,
+    /// Other files are at it right now, and their copies are removed after that.
+    Later,
+    /// The accounts whose drive has room are at their limit.
+    AfterLimit,
+    /// Nothing of the app's is in the way.
+    None,
 }
 
 /// A link to download from, which keeps its account in use until it is dropped.
@@ -160,28 +176,10 @@ pub struct Downloader {
     store: Arc<Mutex<Store>>,
     http: Http,
     limits: Arc<Limits>,
-    /// Copies on the user's drive that running jobs download from.
-    copies_in_use: Arc<AtomicUsize>,
     os: TargetOs,
     waits: [Duration; 5],
     /// See [`limit_wait`].
     limit_wait: fn(i64, u32) -> Duration,
-}
-
-/// Counts a job's copy among those in use for as long as the job runs.
-struct CopyInUse(Arc<AtomicUsize>);
-
-impl CopyInUse {
-    fn new(count: &Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(count))
-    }
-}
-
-impl Drop for CopyInUse {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 /// Why an attempt of a job ends without the file.
@@ -218,6 +216,10 @@ enum Next {
     Wait,
     /// Try again, but not forever.
     WaitLimited,
+    /// Try again a few times.
+    WaitBriefly,
+    /// The same, and then when the limit is over.
+    WaitBrieflyThenForLimit,
     /// Try again at once if this try brought something, else like `WaitLimited`.
     AtOnce,
 }
@@ -235,7 +237,6 @@ impl Downloader {
             store,
             http,
             limits,
-            copies_in_use: Arc::default(),
             os,
             waits: WAITS,
             limit_wait: |now, waited| {
@@ -262,16 +263,11 @@ impl Downloader {
             return Ok(already_saved_outcome(saved));
         }
         let log = Arc::new(Log::new(Arc::clone(&self.store), job.id.0, item.size));
-        let copy = item
-            .own_file_id
-            .is_some()
-            .then(|| CopyInUse::new(&self.copies_in_use));
         let mut attempt = Attempt {
             owner: self,
             job,
             options,
             item,
-            copy,
             account: None,
             offers: self.links.offers(),
             log: Arc::clone(&log),
@@ -355,7 +351,6 @@ struct Attempt<'a> {
     job: &'a JobContext,
     options: JobOptions,
     item: PikPakItem,
-    copy: Option<CopyInUse>,
     /// The name of the account last downloaded with.
     account: Option<String>,
     offers: Option<watch::Receiver<()>>,
@@ -447,19 +442,25 @@ impl Attempt<'_> {
             if trouble.drop_link {
                 link = None;
             }
-            let limited = match trouble.next {
+            let most = match trouble.next {
                 Next::Stop => return Err(trouble.into_end()),
                 Next::AfterLimit => return Err(End::AtLimit(trouble)),
                 Next::Now => continue,
                 // A link that worked before has expired; only a new one that is refused too has
                 // to wait.
                 Next::AtOnce if progressed || used_link => continue,
-                Next::AtOnce | Next::WaitLimited => true,
-                Next::Wait => false,
+                Next::AtOnce | Next::WaitLimited => Some(MAX_STUCK),
+                Next::WaitBriefly | Next::WaitBrieflyThenForLimit => Some(MAX_WITHOUT_ROOM),
+                Next::Wait => None,
             };
             in_a_row += 1;
-            stuck = if limited { stuck + 1 } else { 0 };
-            if stuck >= MAX_STUCK {
+            stuck = if most.is_some() { stuck + 1 } else { 0 };
+            if most.is_some_and(|most| stuck >= most) {
+                if matches!(trouble.next, Next::WaitBrieflyThenForLimit) {
+                    let limit = "the other PikPak drives have no room".to_owned();
+                    let limit = PikPakError::DailyLimit(limit);
+                    return Err(End::AtLimit(Trouble::from_api(limit)));
+                }
                 if trouble.useless_copy {
                     self.remove_copy().await;
                 }
@@ -671,18 +672,13 @@ impl Attempt<'_> {
         let grant = match grant {
             Ok(grant) => grant,
             Err(error) => {
-                let full = error == PikPakError::DriveFull;
-                let mut trouble = Trouble::from_api(error);
-                if full {
-                    trouble.next = self.after_full_drive().await;
+                if error == PikPakError::DriveFull {
+                    return Err(self.after_full_drive().await);
                 }
-                return Err(trouble);
+                return Err(Trouble::from_api(error));
             }
         };
         let link = &grant.link;
-        if link.own_file_id.is_some() && self.copy.is_none() {
-            self.copy = Some(CopyInUse::new(&self.owner.copies_in_use));
-        }
         if link.own_file_id.is_some() && link.own_file_id != self.item.own_file_id {
             // Remembered at once: the next link comes from the same copy.
             self.item.own_file_id.clone_from(&link.own_file_id);
@@ -697,23 +693,22 @@ impl Attempt<'_> {
         Ok(grant)
     }
 
-    /// A full drive gets room again when copies are deleted once their files are saved.
-    async fn after_full_drive(&self) -> Next {
+    /// A full drive gets room again when copies are deleted.
+    async fn after_full_drive(&self) -> Trouble {
+        let full = Trouble::from_api(PikPakError::DriveFull);
         let how = self.owner.limits.copies();
         if how != OwnCopies::Delete {
-            return Next::Stop;
+            return full;
         }
-        let links = Arc::clone(&self.owner.links);
-        if blocking(move || links.make_room(how)).await {
-            return Next::Now;
-        }
-        let in_use = self.owner.copies_in_use.load(Ordering::Relaxed);
-        if in_use > usize::from(self.copy.is_some()) {
-            Next::Wait
-        } else {
-            // The last copy may have been deleted since the drive was found full.
-            Next::WaitLimited
-        }
+        let (links, item) = (Arc::clone(&self.owner.links), self.item.clone());
+        let next = match blocking(move || links.make_room(&item, how)).await {
+            Room::Made => Next::Now,
+            Room::Later => Next::Wait,
+            // PikPak may still be about to delete a copy: that is no reason to wait for a day.
+            Room::AfterLimit => Next::WaitBrieflyThenForLimit,
+            Room::None => Next::WaitBriefly,
+        };
+        Trouble { next, ..full }
     }
 
     /// Compares the complete file with the hash PikPak lists for it.

@@ -290,7 +290,7 @@ fn error_reason(category: ErrorCategory, language: Language) -> &'static str {
             ErrorCategory::Network => "通信エラーが発生しました",
             ErrorCategory::Postprocess => "後処理に失敗しました",
             ErrorCategory::DriveFull => {
-                "PikPakのドライブに空きがありません（設定のPikPakで、保存後のコピーを削除できます）"
+                "PikPakのドライブに空きがありません（ごみ箱も空にしてください。設定のPikPakで、保存後のコピーを削除できます）"
             }
             ErrorCategory::DailyLimit => {
                 "PikPakのダウンロード上限に達しました（1日の上限は日本時間の午前1時ごろに戻ります）"
@@ -313,7 +313,7 @@ fn error_reason(category: ErrorCategory, language: Language) -> &'static str {
             ErrorCategory::Network => "A network error occurred",
             ErrorCategory::Postprocess => "Post-processing failed",
             ErrorCategory::DriveFull => {
-                "Your PikPak drive is full (Settings > PikPak can delete the copies once saved)"
+                "Your PikPak drive is full (empty its trash too; Settings > PikPak can delete the copies once saved)"
             }
             ErrorCategory::DailyLimit => {
                 "Your PikPak account's download limit is reached (the daily limit resets around 0:00 Singapore time)"

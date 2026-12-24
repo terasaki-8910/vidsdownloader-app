@@ -43,6 +43,9 @@ pub(in crate::pikpak) struct DriveState {
     pub idle_deletes: usize,
     /// Requests to delete that are refused.
     pub refused_deletes: usize,
+    /// Requests for a copy, or for how full the drive is, that find it full all the same: what
+    /// was deleted still counts.
+    pub crowded: usize,
     /// A copy that stays whatever is asked.
     undeletable: Option<String>,
     /// The size of every shared file.
@@ -53,6 +56,8 @@ pub(in crate::pikpak) struct DriveState {
     pub lost_answers: usize,
     /// A task's answer names no copy.
     unnamed: bool,
+    /// Tasks go on and on, and there is no copy.
+    pub stuck: bool,
     /// How a file that is gone is answered.
     gone: fn() -> Answer,
     link_base: String,
@@ -73,6 +78,18 @@ impl DriveState {
 
     pub fn empty(&mut self) {
         self.files.clear();
+    }
+
+    /// Puts a file of the user's own into the drive.
+    pub fn occupy(&mut self, size: u64) {
+        self.files.push(Stored {
+            id: format!("VOown{}", self.files.len()),
+            source: String::new(),
+            size,
+            created: 0,
+            trashed: false,
+            served: false,
+        });
     }
 
     /// The account reaches its limit, also for the links it has handed out.
@@ -108,7 +125,7 @@ impl DriveState {
         };
         json!({
             "id": task,
-            "phase": "PHASE_TYPE_COMPLETE",
+            "phase": if self.stuck { "PHASE_TYPE_RUNNING" } else { "PHASE_TYPE_COMPLETE" },
             "created_time": OffsetDateTime::from_unix_timestamp(*created).unwrap()
                 .format(&Rfc3339).unwrap(),
             "params": { "trace_file_ids": trace.to_string() },
@@ -144,6 +161,12 @@ impl DriveState {
         }))
     }
 
+    fn is_crowded(&mut self) -> bool {
+        let crowded = self.crowded > 0;
+        self.crowded = self.crowded.saturating_sub(1);
+        crowded
+    }
+
     fn answer(&mut self, hit: &Hit) -> Option<Answer> {
         let ids = |hit: &Hit| -> Vec<String> {
             serde_json::from_value(hit.body["ids"].clone()).unwrap_or_default()
@@ -157,13 +180,13 @@ impl DriveState {
             })),
             "/api/drive/v1/about" => ok(json!({ "quota": {
                 "limit": self.room.to_string(),
-                "usage": self.used().to_string(),
+                "usage": if self.is_crowded() { self.room } else { self.used() }.to_string(),
             } })),
             "/api/drive/v1/share/file_info" => ok(json!({})),
             "/api/drive/v1/share/restore" => {
                 let source = hit.body["file_ids"][0].as_str().unwrap().to_owned();
                 let size = self.size;
-                if self.used() + size > self.room {
+                if self.is_crowded() || self.used() + size > self.room {
                     return Some(status(
                         400,
                         json!({ "error_code": 8, "error": "file_space_not_enough" }),
@@ -222,6 +245,8 @@ impl DriveState {
     }
 }
 
+pub(in crate::pikpak) const NAMES: [&str; 5] = ["first", "second", "third", "fourth", "fifth"];
+
 /// A stand-in PikPak drive with one account.
 pub(in crate::pikpak) struct FakeDrive {
     fake: Fake,
@@ -240,11 +265,13 @@ impl FakeDrive {
             tasks: Vec::new(),
             idle_deletes: 0,
             refused_deletes: 0,
+            crowded: 0,
             undeletable: None,
             size,
             trash_first: false,
             lost_answers: 0,
             unnamed: false,
+            stuck: false,
             gone: file_not_found,
             link_base: link_base.to_owned(),
         }));
@@ -275,19 +302,19 @@ impl FakeDrive {
         accounts
     }
 
-    /// Accounts named "first" and "second" with a drive each, in this order.
-    pub fn accounts(drives: [&Self; 2]) -> Accounts {
+    /// Accounts with a drive each, in this order, named after [`NAMES`].
+    pub fn accounts<const N: usize>(drives: [&Self; N]) -> Accounts {
         let copies = Copies::new(Arc::<MemoryCopies>::default());
         let guest = drives[0].open(&Arc::default(), &copies);
         let accounts = Accounts::new(Arc::new(guest), Arc::clone(&copies), || {});
-        drives[1].state.lock().unwrap().user = "user2".to_owned();
-        accounts.set(
-            vec![(1, "first".to_owned()), (2, "second".to_owned())],
-            |id| {
-                let drive = drives[usize::try_from(id).unwrap() - 1];
-                drive.open(&login(&format!("user{id}")), &copies)
-            },
-        );
+        for (drive, id) in drives.iter().zip(1..) {
+            drive.state.lock().unwrap().user = format!("user{id}");
+        }
+        let names = (1..).zip(NAMES.map(str::to_owned)).take(N);
+        accounts.set(names.collect(), |id| {
+            let drive = drives[usize::try_from(id).unwrap() - 1];
+            drive.open(&login(&format!("user{id}")), &copies)
+        });
         accounts
     }
 
@@ -714,4 +741,47 @@ fn copies_of_another_account_are_neither_used_nor_removed() {
         .let_go(&with_copy(&second), OwnCopies::Delete)
         .unwrap();
     assert_eq!((drive.left_over(), drive.listed()), (1, 1));
+}
+
+#[test]
+fn a_copy_that_is_never_finished_is_asked_for_again_after_a_while() {
+    let drive = small_drive();
+    drive.change(|state| state.stuck = true);
+    let timed_out = |result: Result<DownloadLink, PikPakError>| matches!(result, Err(PikPakError::Api { error, .. }) if error == "restore_timeout");
+    let client = drive.client();
+    for _ in 0..2 {
+        assert!(timed_out(link(&client, &item())));
+    }
+    assert_eq!(drive.copies(), 1);
+    drop(client);
+
+    // Much later the task still runs, but a new one would be done.
+    for copy in drive.list.0.lock().unwrap().iter_mut() {
+        copy.asked_at = Some(unix_now() - 11 * 60);
+    }
+    let client = drive.client();
+    assert!(timed_out(link(&client, &item())));
+    assert_eq!((drive.copies(), drive.listed()), (2, 2));
+    // Both are finished after all, and the first is removed.
+    drive.change(|state| state.stuck = false);
+    link(&client, &item()).unwrap();
+    assert_eq!(client.remove_copies(OwnCopies::Delete), Ok(1));
+    assert_eq!((drive.left_over(), drive.listed()), (1, 1));
+}
+
+#[test]
+fn a_copy_that_never_came_is_forgotten_in_the_end() {
+    let drive = small_drive();
+    drive.change(|state| state.stuck = true);
+    let client = drive.client();
+    link(&client, &item()).unwrap_err();
+    client.keep_needed(|| Some(Vec::new()));
+    client.remove_copies(OwnCopies::Delete).unwrap_err();
+    assert_eq!(drive.listed(), 1);
+    drop(client);
+    for copy in drive.list.0.lock().unwrap().iter_mut() {
+        copy.asked_at = Some(unix_now() - 25 * 60 * 60);
+    }
+    drive.client().remove_copies(OwnCopies::Delete).unwrap_err();
+    assert_eq!(drive.listed(), 0);
 }

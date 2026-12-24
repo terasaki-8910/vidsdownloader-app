@@ -95,6 +95,48 @@ fn the_next_account_waits_for_the_downloads_of_the_one_before() {
 }
 
 #[test]
+fn a_file_that_finds_an_account_in_use_says_what_it_waits_for() {
+    let drives = drives();
+    let accounts = FakeDrive::accounts([&drives[0], &drives[1]]);
+    let full = |drive: &FakeDrive| drive.state.lock().unwrap().occupy(9 * SIZE);
+    let ask_in_vain = || {
+        assert_eq!(
+            ask(&accounts, &file("one")).err(),
+            Some(PikPakError::DriveFull)
+        )
+    };
+    assert_eq!(accounts.in_use(&file("two")), PikPakError::AccountInUse);
+    // No drive has room, and no account is at its limit.
+    drives.iter().for_each(full);
+    ask_in_vain();
+    assert_eq!(accounts.in_use(&file("two")), PikPakError::DriveFull);
+    // One is: that is what ends first, or the download that runs.
+    drives[1].state.lock().unwrap().empty();
+    set_allowance(&drives[1], 0);
+    a_while();
+    ask_in_vain();
+    assert_eq!(accounts.in_use(&file("two")), PikPakError::AccountInUse);
+}
+
+#[test]
+fn a_file_that_only_asks_another_account_is_waited_for() {
+    let drives = drives();
+    let accounts = FakeDrive::accounts([&drives[0], &drives[1]]);
+    let cancel = CancelToken::new();
+    let asking = accounts.claim(2, &file("one"), &cancel).unwrap();
+    std::thread::scope(|scope| {
+        let two = scope.spawn(|| served_by(&accounts, "two"));
+        let three = scope.spawn(|| accounts.claim(1, &file("three"), &cancel).err());
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!three.is_finished());
+        cancel.cancel();
+        assert_eq!(three.join().unwrap(), Some(PikPakError::Canceled));
+        drop(asking);
+        two.join().unwrap();
+    });
+}
+
+#[test]
 fn an_account_with_too_little_left_gets_no_useless_copy() {
     let drives = drives();
     let accounts = FakeDrive::accounts([&drives[0], &drives[1]]);
