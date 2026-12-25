@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -282,6 +283,15 @@ pub(in crate::pikpak) fn item() -> PikPakItem {
     }
 }
 
+fn access() -> ShareAccess {
+    ShareAccess {
+        share_id: "share1".to_owned(),
+        title: None,
+        pass_code_token: String::new(),
+        root: FolderPage::default(),
+    }
+}
+
 fn open(client: &PikPakClient) -> Result<ShareAccess, PikPakError> {
     client.open_share("share1", None)
 }
@@ -352,15 +362,17 @@ fn tree(hit: &Hit) -> Option<Answer> {
 fn a_share_is_listed_breadth_first_one_batch_per_page() {
     let fake = Fake::start(tree);
     let client = fake.anonymous();
-    let access = ShareAccess {
-        share_id: "share1".to_owned(),
-        title: None,
-        pass_code_token: String::new(),
-    };
+    let access = access();
     let mut batches = Vec::new();
-    list_tree(&client, &access, &CancelToken::new(), &mut |batch| {
-        batches.push(batch);
-    })
+    list_tree(
+        &client,
+        &access,
+        &Start::default(),
+        &CancelToken::new(),
+        &mut |batch| {
+            batches.push(batch);
+        },
+    )
     .unwrap();
 
     let progress: Vec<_> = batches
@@ -413,18 +425,186 @@ fn a_share_is_listed_breadth_first_one_batch_per_page() {
     );
 }
 
+/// A share URL whose path names these ids.
+fn path_to(ids: &[&str], from_root: bool) -> ShareRef {
+    ShareRef {
+        share_id: "share1".to_owned(),
+        path: ids.iter().map(|id| (*id).to_owned()).collect(),
+        from_root,
+        hints: Vec::new(),
+    }
+}
+
+/// What listing the folder of `share` alone asks for and finds: the start, the file ids, and the folders
+/// whose content was asked for.
+fn listed(
+    fake: &Fake,
+    access: &ShareAccess,
+    share: &ShareRef,
+) -> (Start, Vec<ShareFile>, Vec<String>) {
+    let client = fake.anonymous();
+    let start = find_start(&client, access, share, &CancelToken::new()).unwrap();
+    let mut files = Vec::new();
+    list_tree(&client, access, &start, &CancelToken::new(), &mut |batch| {
+        files.extend(batch.files);
+    })
+    .unwrap();
+    let asked = fake
+        .hits(DETAIL)
+        .iter()
+        .map(|hit| hit.query.get("parent_id").cloned().unwrap_or_default())
+        .collect();
+    (start, files, asked)
+}
+
+/// A share whose root, and folder A in it, are far too full to be read for one folder.
+fn full(hit: &Hit, names: bool) -> Option<Answer> {
+    match hit.path.as_str() {
+        SHARE => Some(ok(json!({
+            "share_status": "OK",
+            "files": [file("f0"), folder("A")],
+            "next_page_token": "more",
+        }))),
+        FILE_INFO => {
+            let id = hit.query["file_id"].as_str();
+            let info = if id.starts_with('f') {
+                file(id)
+            } else {
+                folder(id)
+            };
+            Some(if names {
+                ok(json!({ "share_status": "OK", "file_info": info }))
+            } else {
+                status(400, json!({ "error_code": 3, "error": "invalid_argument" }))
+            })
+        }
+        DETAIL => {
+            let parent = hit.query.get("parent_id").map_or("", String::as_str);
+            let page: usize = hit
+                .query
+                .get("page_token")
+                .map_or(0, |p| p.parse().unwrap());
+            let (files, next) = match parent {
+                "C" => (vec![file("f4"), folder("D")], String::new()),
+                "D" => (vec![file("f5")], String::new()),
+                _ => (
+                    vec![folder(&format!("{parent}other{page}")), folder("elsewhere")],
+                    (page + 1).to_string(),
+                ),
+            };
+            Some(ok(
+                json!({ "share_status": "OK", "files": files, "next_page_token": next }),
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn only_the_folder_a_url_points_at_is_read() {
+    let fake = Fake::start(|hit| full(hit, true));
+    let access = open(&fake.anonymous()).unwrap();
+    let (start, files, asked) = listed(&fake, &access, &path_to(&["A", "C"], true));
+    assert_eq!(start.ids, ["A", "C"]);
+    assert_eq!(start.names, ["name of A", "name of C"]);
+    // C and the folder in it; never the full folders above.
+    assert_eq!(asked, ["C", "D"]);
+    assert_eq!(fake.count(FILE_INFO), 1);
+    assert_eq!(files[0].id, "f4");
+    assert_eq!(files[0].folder, ["name of A", "name of C"]);
+    assert_eq!(files[1].id, "f5");
+    assert_eq!(files[1].folder, ["name of A", "name of C", "name of D"]);
+    assert_eq!(files[1].folder_ids, ["A", "C", "D"]);
+}
+
+#[test]
+fn a_file_at_the_end_of_the_path_stands_for_its_folder() {
+    let fake = Fake::start(|hit| full(hit, true));
+    let access = open(&fake.anonymous()).unwrap();
+    let (start, _, asked) = listed(&fake, &access, &path_to(&["A", "C", "f4"], true));
+    assert_eq!(start.ids, ["A", "C"]);
+    assert_eq!(asked, ["C", "D"]);
+}
+
+#[test]
+fn a_folder_without_a_name_of_its_own_is_looked_for_in_the_one_above() {
+    // PikPak says nothing about the folder itself, and it is far down in a full one.
+    let fake = Fake::start(|hit| full(hit, false));
+    let access = open(&fake.anonymous()).unwrap();
+    let (start, files, asked) = listed(&fake, &access, &path_to(&["A", "C"], true));
+    assert_eq!(start.names, ["name of A", "PikPak-C"]);
+    assert_eq!(files.len(), 2);
+    // Ten pages of A for the name, one look into C, then the listing.
+    assert_eq!(asked.iter().filter(|id| *id == "A").count(), 10);
+    assert_eq!(asked[10..], ["C", "C", "D"]);
+
+    // The top folder is far down in the root, which is as full: the root is only looked
+    // through when the URL does not say that the folder is there.
+    let fake = Fake::start(|hit| full(hit, true));
+    let mut far = access.clone();
+    far.root.folders.clear();
+    let (start, _, asked) = listed(&fake, &far, &path_to(&["A", "C"], true));
+    assert_eq!(start.names, ["name of A", "name of C"]);
+    assert_eq!(asked, ["C", "D"]);
+    let fake = Fake::start(|hit| full(hit, true));
+    let (start, _, asked) = listed(&fake, &far, &path_to(&["C"], false));
+    assert_eq!(start.names, ["name of C"]);
+    assert_eq!(asked.iter().filter(|id| id.is_empty()).count(), 10);
+    assert_eq!(asked[10..], ["C", "D"]);
+
+    let fake = Fake::start(tree);
+    let mut access = access;
+    access.root = FolderPage::default();
+    let (start, files, asked) = listed(&fake, &access, &path_to(&["A", "C"], true));
+    assert_eq!(start.names, ["name of A", "name of C"]);
+    assert_eq!(files[0].id, "f4");
+    assert_eq!(asked, ["", "A", "C", "B"]);
+}
+
+#[test]
+fn a_path_that_leads_nowhere_shows_the_whole_share() {
+    // C is a folder of the share but not of its root, so the way to it is not known.
+    for path in [&["C"][..], &["gone"], &["A", "gone"], &["f1", "A"], &[]] {
+        let fake = Fake::start(tree);
+        let (start, files, _) = listed(&fake, &access(), &path_to(path, false));
+        assert_eq!(start, Start::default(), "{path:?}");
+        assert_eq!(files.len(), 4, "{path:?}");
+    }
+}
+
+#[test]
+fn looking_for_a_folder_ends_with_the_network_and_when_canceled() {
+    let fake = Fake::start(|hit| (hit.path == FILE_INFO).then(|| status(503, json!({}))));
+    let client = fake.anonymous();
+    let mut access = access();
+    access.root.folders = vec![FolderEntry {
+        id: "A".to_owned(),
+        name: "a".to_owned(),
+    }];
+    let path = path_to(&["A", "C"], true);
+    let found = find_start(&client, &access, &path, &CancelToken::new());
+    assert!(matches!(found, Err(PikPakError::Http { status: 503, .. })));
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let found = find_start(&client, &access, &path, &cancel);
+    assert_eq!(found, Err(PikPakError::Canceled));
+}
+
 #[test]
 fn a_listing_that_repeats_its_pages_ends() {
     let fake = Fake::start(|hit| {
         (hit.path == DETAIL).then(|| ok(json!({ "files": [], "next_page_token": "again" })))
     });
     let client = fake.anonymous();
-    let access = ShareAccess {
-        share_id: "share1".to_owned(),
-        title: None,
-        pass_code_token: String::new(),
-    };
-    let result = list_tree(&client, &access, &CancelToken::new(), &mut |_| {});
+    let access = access();
+    let result = list_tree(
+        &client,
+        &access,
+        &Start::default(),
+        &CancelToken::new(),
+        &mut |_| {},
+    );
     assert!(matches!(result, Err(PikPakError::BadAnswer(_))));
     assert_eq!(fake.count(DETAIL), 2);
 }
@@ -605,6 +785,136 @@ fn a_refused_refresh_token_ends_the_login() {
         assert_eq!(store.get(), None);
         assert_eq!(fake.count(SHARE), 0);
     }
+}
+
+/// PikPak's rule: a refresh token works once.
+fn token_works_once(newest: &AtomicUsize, hit: &Hit) -> Option<Answer> {
+    if hit.path != TOKEN {
+        return (hit.path == SHARE).then(|| ok(json!({})));
+    }
+    let now = newest.load(Ordering::SeqCst);
+    Some(if hit.body["refresh_token"] == format!("refresh-{now}") {
+        newest.store(now + 1, Ordering::SeqCst);
+        ok(tokens(now + 1))
+    } else {
+        status(400, json!({ "error_code": 4126, "error": "invalid_grant" }))
+    })
+}
+
+#[test]
+fn a_login_that_another_copy_of_the_app_renewed_is_not_lost() {
+    let newest = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&newest);
+    let fake = Fake::start(move |hit| token_works_once(&served, hit));
+    let store = MemoryStore::with(session(0));
+    // Both copies read the login when they start.
+    let (first, second) = (fake.client(&store), fake.client(&store));
+    open(&first).unwrap();
+    open(&second).unwrap();
+    assert!(second.signed_in());
+    assert_eq!(store.get().unwrap().refresh_token, "refresh-1");
+    // The renewed login was there to be read: nothing was asked for twice.
+    assert_eq!(fake.count(TOKEN), 1);
+}
+
+/// Another copy of the app stores the login it renewed between two looks of this one.
+struct LateStore {
+    looks: AtomicUsize,
+    /// The login both copies had, and how many looks still find it.
+    old: (Session, usize),
+    cleared: AtomicUsize,
+}
+
+impl SessionStore for LateStore {
+    fn load(&self) -> Option<Session> {
+        let look = self.looks.fetch_add(1, Ordering::SeqCst);
+        Some(if look < self.old.1 {
+            self.old.0.clone()
+        } else {
+            Session {
+                access_token: "access-9".to_owned(),
+                refresh_token: "refresh-9".to_owned(),
+                ..session(3600)
+            }
+        })
+    }
+
+    fn save(&self, _: &Session) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        self.cleared.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_login_renewed_by_another_copy_at_the_same_moment_is_not_lost() {
+    // One look at the start, one before the refresh, then up to four after it was refused.
+    for old in 2..=5 {
+        let fake = Fake::start(|hit| match hit.path.as_str() {
+            TOKEN => Some(status(400, json!({ "error": "invalid_grant" }))),
+            SHARE => Some(ok(json!({}))),
+            _ => None,
+        });
+        let store = Arc::new(LateStore {
+            looks: AtomicUsize::new(0),
+            old: (session(0), old),
+            cleared: AtomicUsize::new(0),
+        });
+        let sessions: Arc<dyn SessionStore> = store.clone();
+        let copies = Copies::new(Arc::<MemoryCopies>::default());
+        let client = PikPakClient::new(fake.endpoints(), "device-1".to_owned(), sessions, copies)
+            .with_tick(TICK);
+        open(&client).unwrap();
+        assert_eq!(
+            fake.hits(SHARE)[0].headers["authorization"],
+            "Bearer access-9"
+        );
+        assert_eq!(fake.count(TOKEN), 1);
+        assert_eq!(store.cleared.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A disk that keeps what it had.
+struct FullDisk(Session);
+
+impl SessionStore for FullDisk {
+    fn load(&self) -> Option<Session> {
+        Some(self.0.clone())
+    }
+
+    fn save(&self, _: &Session) -> Result<(), String> {
+        Err("no space left".to_owned())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_login_that_could_not_be_stored_is_not_replaced_by_the_older_one_on_the_disk() {
+    let newest = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&newest);
+    let fake = Fake::start(move |hit| {
+        if hit.path == SHARE && hit.headers["authorization"] == "Bearer access-1" {
+            return Some(status(401, json!({ "error_code": 16 })));
+        }
+        token_works_once(&served, hit)
+    });
+    let client = PikPakClient::new(
+        fake.endpoints(),
+        "device-1".to_owned(),
+        Arc::new(FullDisk(session(0))),
+        Copies::new(Arc::<MemoryCopies>::default()),
+    )
+    .with_tick(TICK);
+    // The first refresh is due, the second is asked for by the answer.
+    open(&client).unwrap();
+    assert_eq!(newest.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.count(TOKEN), 2);
 }
 
 #[test]
@@ -1158,13 +1468,11 @@ fn an_items_password_opens_the_share_for_its_link() {
 fn a_listing_stops_when_canceled() {
     let fake = Fake::start(tree);
     let client = fake.anonymous();
-    let access = ShareAccess {
-        share_id: "share1".to_owned(),
-        title: None,
-        pass_code_token: String::new(),
-    };
+    let access = access();
     let cancel = CancelToken::new();
-    let result = list_tree(&client, &access, &cancel, &mut |_| cancel.cancel());
+    let result = list_tree(&client, &access, &Start::default(), &cancel, &mut |_| {
+        cancel.cancel()
+    });
     assert_eq!(result, Err(PikPakError::Canceled));
     assert_eq!(fake.count(DETAIL), 1);
 }
@@ -1182,13 +1490,9 @@ fn canceling_ends_a_wait_before_the_next_try() {
         }
     });
     let client = fake.anonymous().with_tick(Duration::from_secs(1));
-    let access = ShareAccess {
-        share_id: "share1".to_owned(),
-        title: None,
-        pass_code_token: String::new(),
-    };
+    let access = access();
     let start = Instant::now();
-    let result = list_tree(&client, &access, &cancel, &mut |_| {});
+    let result = list_tree(&client, &access, &Start::default(), &cancel, &mut |_| {});
     assert_eq!(result, Err(PikPakError::Canceled));
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(fake.count(DETAIL), 1);
@@ -1226,6 +1530,7 @@ fn no_secret_appears_in_debug_or_error_text() {
         share_id: "share1".to_owned(),
         title: None,
         pass_code_token: "SECRET-share-token".to_owned(),
+        root: FolderPage::default(),
     };
     let link = DownloadLink {
         url: "https://SECRET-user@dl.example/file?sig=SECRET-sig#SECRET-part".to_owned(),

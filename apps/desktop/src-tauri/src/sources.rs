@@ -24,7 +24,7 @@ use vids_core::store::{NewSource, Rule, Source, SourceKind, Store, StoreError};
 use vids_core::tools::Tool;
 use vids_core::types::ErrorCategory;
 
-use crate::browser::BrowserProfile;
+use crate::browser::{BrowserProfile, CheckPage};
 use crate::collector::{self, CollectItem, CollectSnapshot};
 use crate::commands::job_options;
 use crate::method_options::{
@@ -41,6 +41,10 @@ const PREVIEW_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_RULE_SCANS: u32 = 10;
 /// How long a rule check waits for the page to finish loading.
 const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a rule check waits for the loaded page to show its first item. Pages such as X's
+/// fetch their listing after the load event, sometimes many seconds later.
+const FIRST_ITEM_TIMEOUT: Duration = Duration::from_secs(15);
+const FIRST_ITEM_TICK: Duration = Duration::from_millis(500);
 /// How often automatic checks look for due sources.
 const AUTO_CHECK_TICK: Duration = Duration::from_secs(60);
 const MAX_NAME_CHARS: usize = 200;
@@ -789,9 +793,9 @@ impl SourceManager {
         self.queue_new_items(source, rule_check_items(collected)?, cancel)
     }
 
-    /// Opens the page, waits for it to load, then scans with the rule's shape and scrolls
-    /// until [`rule_scan_done`]. Returns every item found, in page order. The webview is
-    /// closed on every path.
+    /// Opens the page, waits for it to load and to show a first item, then scans with the
+    /// rule's shape and scrolls until [`rule_scan_done`]. Returns every item found, in page
+    /// order. The webview is closed on every path.
     async fn scan_rule_page(
         &self,
         source: &Source,
@@ -825,7 +829,13 @@ impl SourceManager {
                 category: ErrorCategory::Network,
                 message,
             })?;
-        // Pages often fill their listing right after the load event.
+        // Not scrolled meanwhile: a page that keeps only what is on screen would drop its
+        // newest items.
+        let shown = first_shown(FIRST_ITEM_TIMEOUT, FIRST_ITEM_TICK, || {
+            shows_an_item(&page, &scan)
+        });
+        until_cancelled(cancel, shown).await?;
+        // The rest of a listing often follows right after its first items.
         until_cancelled(cancel, tokio::time::sleep(collector::SCROLL_WAIT)).await?;
 
         let mut items = Vec::new();
@@ -1016,6 +1026,27 @@ fn register_in_store(
             Err(error.to_string())
         }
     }
+}
+
+/// Looks until something is shown, or for `timeout`.
+async fn first_shown<F>(timeout: Duration, tick: Duration, mut look: impl FnMut() -> F)
+where
+    F: Future<Output = bool>,
+{
+    let started = Instant::now();
+    while !look().await && started.elapsed() < timeout {
+        tokio::time::sleep(tick).await;
+    }
+}
+
+/// Whether the page shows anything of the rule's shape, ads included.
+async fn shows_an_item(page: &CheckPage, scan: &str) -> bool {
+    // A page that is being loaded again cannot answer; the next look can.
+    let Ok(value) = page.execute(scan).await else {
+        return false;
+    };
+    collector::parse_scan_result(value)
+        .is_ok_and(|result| !(result.items.is_empty() && result.ads.is_empty()))
 }
 
 /// A rule check's items, keyed by URL in page order. A check that found nothing at all for
@@ -1449,6 +1480,29 @@ mod tests {
         assert!(rule_scan_done(3, 10, false, 2));
         // A limit of one scan never scrolls.
         assert!(rule_scan_done(1, 1, false, 0));
+    }
+
+    #[tokio::test]
+    async fn a_page_is_given_time_to_show_its_first_item() {
+        let tick = Duration::from_millis(5);
+        let mut looks = 0;
+        first_shown(Duration::from_secs(60), tick, || {
+            looks += 1;
+            std::future::ready(looks == 4)
+        })
+        .await;
+        assert_eq!(looks, 4, "no longer than until something is shown");
+
+        let started = Instant::now();
+        let mut looks = 0;
+        first_shown(Duration::from_millis(60), tick, || {
+            looks += 1;
+            std::future::ready(false)
+        })
+        .await;
+        assert!(looks > 1);
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

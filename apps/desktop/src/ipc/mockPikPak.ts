@@ -1,7 +1,8 @@
 // The mock's PikPak shares: a made-up sample of 60 files in nested folders (and one of
 // 3,000), listed folder by folder over about two seconds. The share's id in the URL picks
 // the state (see #pikpak= in lib/debugHash.ts); a third path segment is the file or folder
-// the URL points at, e.g. https://mypikpak.com/s/open/walk-night.
+// the URL points at, e.g. https://mypikpak.com/s/open/walk-night. "bare" there is a folder
+// without files.
 import type { Events, PikPakFile, PikPakFileKind, PikPakListing, PikPakProblem } from "./contract";
 import { MOCK_PIKPAKS, type MockPikPak } from "../lib/debugHash";
 
@@ -169,6 +170,7 @@ function problemOf(mode: MockPikPak, passCode: string | null): PikPakProblem | n
 export function mockPikPakOpen(
   url: string,
   passCode: string | null,
+  whole: boolean,
   emit: (event: Events["pikpak-listing"]) => void,
 ): PikPakListing {
   const token = `mock-share-${nextToken++}`;
@@ -185,6 +187,7 @@ export function mockPikPakOpen(
     problem: null,
     focusFileId: null,
     focusFolderId: null,
+    folderOnly: false,
     saveFolder: ["PikPak"],
   };
   if (problem) return { ...base, status: "failed", problem };
@@ -193,9 +196,11 @@ export function mockPikPakOpen(
   listings.set(token, open);
   const started: PikPakListing = { ...base, title: share.title, saveFolder: ["PikPak", share.title] };
 
-  const all = mode === "empty" ? [] : share.folders;
+  const inTarget = share.folders.filter((entry) => target !== null && entry.ids.includes(target));
+  const folderOnly = !whole && (inTarget.length > 0 || target === "bare");
+  const all = mode === "empty" ? [] : folderOnly ? inTarget : share.folders;
   // Folders known in all: every folder on the way to a file, and the root.
-  const found = new Set(all.flatMap((entry) => entry.ids)).size + 1;
+  const found = folderOnly ? Math.max(1, all.length) : new Set(all.flatMap((entry) => entry.ids)).size + 1;
   const perBatch = mode === "huge" ? 5 : 1;
   const stopAt = mode === "partial" && !partialFailed ? Math.ceil(all.length / 2) : all.length;
   if (stopAt < all.length) partialFailed = true;
@@ -205,7 +210,7 @@ export function mockPikPakOpen(
   if (batches.length === 0) batches.push([]);
 
   let read = 0;
-  const state: PikPakListing = { ...started };
+  const state: PikPakListing = { ...started, folderOnly, focusFolderId: folderOnly ? target : null };
   batches.forEach((batch, index) => {
     open.timers.push(
       setTimeout(

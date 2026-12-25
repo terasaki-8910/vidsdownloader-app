@@ -261,7 +261,7 @@ export interface PikPakListing {
   title: string | null;
   /** "listing" until every folder was read; "stopped" after pikpak_close. */
   status: "listing" | "done" | "stopped" | "failed";
-  /** Folders read, and folders known so far (the root counts). */
+  /** Folders read, and folders known so far (the one the listing starts in counts). */
   foldersDone: number;
   foldersFound: number;
   /** Set with "failed"; the files listed before it stay usable. */
@@ -272,6 +272,8 @@ export interface PikPakListing {
    */
   focusFileId: string | null;
   focusFolderId: string | null;
+  /** Only the folder `focusFolderId` and what is in it is read, not the whole share. */
+  folderOnly: boolean;
   /**
    * Folders below the download folder in which the share's own tree is saved: "PikPak", and
    * the share's name unless the share is a single folder or file. Settled with the first page.
@@ -729,6 +731,11 @@ export interface Commands {
   };
   /** The app's PikPak logins (read from the in-app browser by login_finish). */
   pikpak_account: { args: Record<string, never>; result: PikPakAccount };
+  /**
+   * Whether someone has logged in on the PikPak login page that is open, for login_finish to
+   * take over; a login that was tried before does not count. Rejects when no login is open.
+   */
+  pikpak_login_ready: { args: Record<string, never>; result: boolean };
   /** Forgets one account's PikPak login. Emits "pikpak-account". */
   pikpak_sign_out: { args: { accountId: number }; result: null };
   /** Swaps the account with its neighbour in the order of use. Emits "sites-updated" and "pikpak-account". */
@@ -736,11 +743,12 @@ export interface Commands {
   /** Asks PikPak what the account has left; takes a second or more and can reject. */
   pikpak_quota: { args: { accountId: number }; result: PikPakQuota };
   /**
-   * Opens a PikPak share link and starts reading its whole folder tree; the files arrive as
-   * "pikpak-listing" events, which can start before this resolves. Never rejects for a share
+   * Opens a PikPak share link and starts reading the folder the link points at with all that
+   * is in it; with `whole`, or when the link points at none, the whole share. The files arrive
+   * as "pikpak-listing" events, which can start before this resolves. Never rejects for a share
    * that cannot be opened: the listing comes back "failed" with its problem.
    */
-  pikpak_open: { args: { url: string; passCode: string | null }; result: PikPakListing };
+  pikpak_open: { args: { url: string; passCode: string | null; whole: boolean }; result: PikPakListing };
   /** Stops a listing that is still going on and drops it; an unknown token is not an error. */
   pikpak_close: { args: { token: string }; result: null };
   /**

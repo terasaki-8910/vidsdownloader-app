@@ -13,8 +13,8 @@ use vids_core::executor::JobOptions;
 use vids_core::page_images::BROWSER_USER_AGENT;
 use vids_core::pikpak::{
     self, Accounts, Copies, CopyStore, Downloader, Endpoints, FileKind, Limits, OwnCopy,
-    PikPakClient, PikPakError, PikPakItem, Quota, SITE_NAME, Session, SessionStore, ShareFile,
-    ShareRef,
+    PikPakClient, PikPakError, PikPakItem, Quota, SITE_NAME, Session, SessionStore, ShareAccess,
+    ShareFile, ShareRef, Start,
 };
 use vids_core::queue::{CancelToken, JobDetails, JobId};
 use vids_core::store::{JobFilter, Store, TransferLogEntry};
@@ -51,6 +51,24 @@ pub struct PikPakState {
     open: Box<dyn Fn(i64) -> PikPakClient + Send + Sync>,
     limits: Arc<Limits>,
     listings: Mutex<Listings>,
+    login_watch: Mutex<LoginWatch>,
+}
+
+/// The logins the login page's storage held at the last looks.
+#[derive(Default)]
+struct LoginWatch {
+    last: Option<String>,
+    tried: Option<String>,
+}
+
+impl LoginWatch {
+    /// Whether the page holds a login to take over: the same one at two looks in a row, so the
+    /// page is done with it, and not one that was tried before, which would fail for ever.
+    fn is_ready(&mut self, token: Option<String>) -> bool {
+        let ready = token.is_some() && token == self.last && token != self.tried;
+        self.last = token;
+        ready
+    }
 }
 
 #[derive(Default)]
@@ -97,6 +115,8 @@ pub struct ListingView {
     problem: Option<Problem>,
     focus_file_id: Option<String>,
     focus_folder_id: Option<String>,
+    /// Only the folder the URL points at, and what is in it, is read.
+    folder_only: bool,
     /// Folders below the download folder in which the share's own tree is saved.
     save_folder: Vec<String>,
 }
@@ -212,6 +232,7 @@ impl PikPakState {
                 settings.own_copies,
             )),
             listings: Mutex::default(),
+            login_watch: Mutex::default(),
         };
         let sites = sites::list_sites(&lock_recover(store));
         match sites {
@@ -285,15 +306,11 @@ impl PikPakState {
         );
     }
 
-    /// Takes over, for an account, the login of the page shown in the login browser. PikPak's
-    /// web client keeps it in the page's storage, and the token in it works once, so the
-    /// browser's copy is removed: from here on only the app renews it.
-    pub async fn import_login(
-        &self,
+    /// The login the page shown in the login browser has, if it is one of PikPak's pages.
+    async fn page_login(
         browser: &crate::browser::BrowserManager,
-        account_id: i64,
         domains: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let on_pikpak = browser
             .current_page_url()
             .and_then(|url| tauri::Url::parse(&url).ok())
@@ -304,7 +321,7 @@ impl PikPakState {
                     .any(|domain| sites::host_matches_domain(&host, domain))
             });
         if !on_pikpak {
-            return Err(LOGIN_MISSING.to_owned());
+            return Ok(None);
         }
         let key = serde_json::Value::from(pikpak::WEB_LOGIN_KEY);
         let found = browser
@@ -315,15 +332,47 @@ impl PikPakState {
                  }} catch {{ return null; }} }})()"
             ))
             .await?;
-        let Some(token) = found.as_str().filter(|token| !token.is_empty()) else {
+        Ok(found
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned))
+    }
+
+    /// Whether someone has logged in on the page shown in the login browser, and the login was
+    /// not tried yet. Asked again and again while the page is open.
+    pub async fn login_is_ready(
+        &self,
+        browser: &crate::browser::BrowserManager,
+        domains: &[String],
+    ) -> bool {
+        // A page that is just loading cannot be asked; the next look tells.
+        let token = Self::page_login(browser, domains).await.unwrap_or(None);
+        lock_recover(&self.login_watch).is_ready(token)
+    }
+
+    /// Takes over, for an account, the login of the page shown in the login browser. PikPak's
+    /// web client keeps it in the page's storage, and the token in it works once, so the
+    /// browser's copy is removed: from here on only the app renews it.
+    pub async fn import_login(
+        &self,
+        browser: &crate::browser::BrowserManager,
+        account_id: i64,
+        domains: &[String],
+    ) -> Result<(), String> {
+        let Some(token) = Self::page_login(browser, domains).await? else {
             return Err(LOGIN_MISSING.to_owned());
         };
-        let (accounts, token) = (Arc::clone(&self.accounts), token.to_owned());
+        lock_recover(&self.login_watch).tried = Some(token.clone());
+        let accounts = Arc::clone(&self.accounts);
         let result = blocking(move || accounts.sign_in(account_id, &token)).await?;
-        let known = result == Err(PikPakError::KnownAccount);
-        if result.is_ok() || known {
-            // The page's token no longer works. For another account the login page is needed.
-            let reload = if known { "; location.reload()" } else { "" };
+        let refused = matches!(
+            result,
+            Err(PikPakError::KnownAccount | PikPakError::LoginExpired)
+        );
+        if result.is_ok() || refused {
+            let key = serde_json::Value::from(pikpak::WEB_LOGIN_KEY);
+            // The page's token no longer works. For another login the login page is needed.
+            let reload = if refused { "; location.reload()" } else { "" };
             let forget = format!("localStorage.removeItem({key}){reload}");
             if let Err(error) = browser.execute(&forget).await {
                 eprintln!("could not remove the page's PikPak login: {error}");
@@ -387,9 +436,22 @@ impl PikPakState {
 }
 
 impl Found {
+    /// The listing reads one folder of the share instead of all of it.
+    fn start_in(&mut self, start: &Start, access: &ShareAccess) {
+        let Some(folder) = start.ids.last() else {
+            return;
+        };
+        self.view.folder_only = true;
+        self.view.focus_folder_id = Some(folder.clone());
+        // The files are saved where they would be if the whole share had been read.
+        let root = &access.root;
+        self.root_entries =
+            root.files.len() + root.folders.len() + usize::from(!root.next_page_token.is_empty());
+    }
+
     /// Adds a page of the listing, noting when it holds what the opened URL pointed at.
     fn add(&mut self, batch: pikpak::TreeBatch, hints: &[String]) -> Vec<ShareFile> {
-        if self.view.folders_done == 0 {
+        if self.view.folders_done == 0 && !self.view.folder_only {
             self.root_entries += batch.files.len() + batch.folders.len();
         }
         self.view.folders_done = batch.folders_done;
@@ -440,10 +502,7 @@ impl Found {
         if !(root_is_known && self.root_entries == 1) {
             base.push(match self.view.title.as_deref().map(str::trim) {
                 Some(title) if !title.is_empty() => title.to_owned(),
-                _ => {
-                    let from = share_id.len().saturating_sub(10);
-                    format!("PikPak-{}", share_id.get(from..).unwrap_or(share_id))
-                }
+                _ => pikpak::nameless(share_id),
             });
         }
         base
@@ -503,16 +562,6 @@ fn item(listing: &Listing, base: &[String], file: &ShareFile) -> PikPakItem {
     }
 }
 
-/// The share's page that shows the file's folder.
-fn page_url(share_id: &str, file: &ShareFile) -> String {
-    let mut url = format!("https://mypikpak.com/s/{share_id}");
-    if let Some(folder) = file.folder_ids.last() {
-        url.push('/');
-        url.push_str(folder);
-    }
-    url
-}
-
 /// Tells the UI which accounts have a login and which one is in use.
 pub fn report_accounts(app: &AppHandle) {
     // While the app starts nobody listens yet.
@@ -556,6 +605,19 @@ fn give_old_login_to_an_account(store: &Store, data_dir: &Path) -> Result<(), St
 #[tauri::command]
 pub async fn pikpak_account(state: State<'_, AppState>) -> Result<AccountsView, String> {
     Ok(state.pikpak.accounts_view())
+}
+
+/// Whether the login page that is open has a new login, for login_finish to take over. Only
+/// yes or no: the login itself never goes to the webview.
+#[tauri::command]
+pub async fn pikpak_login_ready(state: State<'_, AppState>) -> Result<bool, String> {
+    let (site_id, _) = state.browser.login_context()?;
+    let site = sites::site_by_id(&lock_recover(&state.store), site_id)?;
+    Ok(site.name == SITE_NAME
+        && state
+            .pikpak
+            .login_is_ready(&state.browser, &site.domains)
+            .await)
 }
 
 #[tauri::command]
@@ -604,6 +666,7 @@ pub async fn pikpak_quota(account_id: i64, state: State<'_, AppState>) -> Result
 pub async fn pikpak_open(
     url: String,
     pass_code: Option<String>,
+    whole: bool,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ListingView, String> {
@@ -645,13 +708,22 @@ pub async fn pikpak_open(
                 eprintln!("could not report a share's files: {error}");
             }
         };
-        let result = pikpak::list_tree(&client, &access, &listing.cancel, &mut |batch| {
-            let (files, view) = {
-                let mut found = lock_recover(&listing.found);
-                let files = found.add(batch, &listing.share.hints);
-                (files, found.view(&listing.share))
-            };
-            send(files, view);
+        // A folder deep in a large share is read by itself, unless everything was asked for.
+        let start = if whole {
+            Ok(Start::default())
+        } else {
+            pikpak::find_start(&client, &access, &listing.share, &listing.cancel)
+        };
+        let result = start.and_then(|start| {
+            lock_recover(&listing.found).start_in(&start, &access);
+            pikpak::list_tree(&client, &access, &start, &listing.cancel, &mut |batch| {
+                let (files, view) = {
+                    let mut found = lock_recover(&listing.found);
+                    let files = found.add(batch, &listing.share.hints);
+                    (files, found.view(&listing.share))
+                };
+                send(files, view);
+            })
         });
         let view = {
             let mut found = lock_recover(&listing.found);
@@ -744,7 +816,11 @@ fn plan(listing: &Listing, file_ids: &[String]) -> Result<Vec<(String, PikPakIte
         .files
         .iter()
         .filter(|file| chosen.contains(file.id.as_str()))
-        .map(|file| (page_url(share_id, file), item(listing, &base, file)))
+        .map(|file| {
+            // The share's page that shows the file's folder.
+            let url = pikpak::share_page_url(share_id, &file.folder_ids);
+            (url, item(listing, &base, file))
+        })
         .collect();
     if planned.is_empty() {
         return Err("none of the chosen files is in this share".to_owned());
@@ -1017,6 +1093,8 @@ mod tests {
             token: "share-1".to_owned(),
             share: ShareRef {
                 share_id: "VOabcdefghijklmn".to_owned(),
+                path: Vec::new(),
+                from_root: false,
                 hints,
             },
             pass_code: Some("1234".to_owned()),
@@ -1093,6 +1171,57 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_read_by_itself_is_saved_where_the_whole_share_would_put_it() {
+        let start = Start {
+            ids: vec!["id-x".to_owned(), "id-y".to_owned()],
+            names: vec!["x".to_owned(), "y".to_owned()],
+        };
+        let entry = |id: &str| pikpak::FolderEntry {
+            id: id.to_owned(),
+            name: String::new(),
+        };
+        let one = vec![entry("id-x")];
+        let two = vec![entry("id-x"), entry("id-z")];
+        for (folders, next, expected) in [
+            (one.clone(), "", &["PikPak", "x", "y"][..]),
+            (two, "", &["PikPak", "旅行", "x", "y"]),
+            (one, "more", &["PikPak", "旅行", "x", "y"]),
+            // PikPak did not say what else is in the root.
+            (Vec::new(), "", &["PikPak", "旅行", "x", "y"]),
+        ] {
+            let access = ShareAccess {
+                share_id: "VOabcdefghijklmn".to_owned(),
+                title: None,
+                pass_code_token: String::new(),
+                root: pikpak::FolderPage {
+                    folders,
+                    next_page_token: next.to_owned(),
+                    ..pikpak::FolderPage::default()
+                },
+            };
+            let share = listing(&["id-x", "id-y"], Some("旅行"), vec![]);
+            {
+                let mut found = lock_recover(&share.found);
+                found.start_in(&start, &access);
+                found.add(batch(vec![file("a", &["x", "y"])], vec![], 1), &[]);
+                assert!(found.view.folder_only);
+                assert_eq!(found.view.focus_folder_id.as_deref(), Some("id-y"));
+            }
+            assert_eq!(folders_of(&share, "a"), expected);
+        }
+        // From the root it is the whole share.
+        let mut found = Found::default();
+        let access = ShareAccess {
+            share_id: String::new(),
+            title: None,
+            pass_code_token: String::new(),
+            root: pikpak::FolderPage::default(),
+        };
+        found.start_in(&Start::default(), &access);
+        assert_eq!(found.view, ListingView::default());
+    }
+
+    #[test]
     fn problems_say_what_the_picker_has_to_ask() {
         let kind = |error: PikPakError| Problem::from(&error).kind;
         assert_eq!(
@@ -1124,10 +1253,31 @@ mod tests {
                 "problem": { "kind": "notAShare", "message": "this is not a PikPak share link" },
                 "focusFileId": null,
                 "focusFolderId": null,
+                "folderOnly": false,
                 "saveFolder": [],
                 "files": [],
             })
         );
+    }
+
+    #[test]
+    fn a_login_on_the_page_is_taken_over_once_it_has_settled() {
+        let mut watch = LoginWatch::default();
+        let look =
+            |watch: &mut LoginWatch, token: Option<&str>| watch.is_ready(token.map(str::to_owned));
+        assert!(!look(&mut watch, None));
+        assert!(!look(&mut watch, None));
+        // The page may still be at it.
+        assert!(!look(&mut watch, Some("one")));
+        assert!(!look(&mut watch, Some("two")));
+        assert!(look(&mut watch, Some("two")));
+
+        // Refused, or the network failed: not again by itself, but another login is.
+        watch.tried = Some("two".to_owned());
+        assert!(!look(&mut watch, Some("two")));
+        assert!(!look(&mut watch, None));
+        assert!(!look(&mut watch, Some("three")));
+        assert!(look(&mut watch, Some("three")));
     }
 
     #[test]

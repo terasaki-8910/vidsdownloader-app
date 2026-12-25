@@ -27,6 +27,9 @@ export interface CollectRequest {
   url: string;
 }
 
+/** How often an open PikPak login page is asked whether someone has logged in. */
+const LOGIN_LOOK_MS = 1_000;
+
 /** A request nobody picked up (the page never loaded, the person went elsewhere) lapses. */
 const COLLECT_REQUEST_TTL_MS = 60_000;
 
@@ -62,7 +65,15 @@ interface SitesContextValue {
    * retries every PikPak job that stopped for a login.
    */
   finishLogin: () => Promise<void>;
+  /** The login is being saved, started by hand or by the app itself (PikPak). */
+  finishingLogin: boolean;
+  /** Ends the login; an account that was added for it alone goes again. */
   cancelLogin: () => Promise<void>;
+  /** The PikPak account whose login was just saved, until something else is opened. */
+  addedLogin: number | null;
+  dismissAddedLogin: () => void;
+  /** Names an account that was added only to log in with it next. */
+  markNewAccount: (accountId: number) => void;
   /**
    * Starts a login for a job that stopped with LoginRequired and remembers the
    * job, so it is retried when that site's login finishes. beforeBrowser runs
@@ -76,6 +87,10 @@ interface SitesContextValue {
 
 const SitesContext = createContext<SitesContextValue | null>(null);
 
+function isPikPak(sites: Site[], siteId: number | null): boolean {
+  return sites.find((site) => site.id === siteId)?.domains.includes(PIKPAK_DOMAIN) ?? false;
+}
+
 /** Built-in sites first, in the order the app adds them, then the ones the user added. */
 function inAddedOrder(list: Site[]): Site[] {
   return [...list].sort((a, b) => a.id - b.id);
@@ -88,6 +103,8 @@ export function SitesProvider({ children }: { children: ReactNode }) {
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [siteReports, setSiteReports] = useState<Record<number, SiteReportEntry>>({});
   const [collectRequest, setCollectRequest] = useState<CollectRequest | null>(null);
+  const [finishingLogin, setFinishingLogin] = useState(false);
+  const [addedLogin, setAddedLogin] = useState<number | null>(null);
 
   // Latest values for callbacks that must not change identity with them.
   const sitesRef = useRef(sites);
@@ -104,6 +121,8 @@ export function SitesProvider({ children }: { children: ReactNode }) {
   // The newest probe of each site: an older one that ends later is ignored.
   const probeRuns = useRef(new Map<number, number>());
   const collectTimer = useRef<number | undefined>(undefined);
+  const finishing = useRef(false);
+  const newAccount = useRef<number | null>(null);
 
   /** Drops the reports of sites that are no longer in the list. */
   const pruneReports = useCallback((list: Site[]) => {
@@ -180,8 +199,14 @@ export function SitesProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const dismissAddedLogin = useCallback(() => setAddedLogin(null), []);
+  const markNewAccount = useCallback((accountId: number) => {
+    newAccount.current = accountId;
+  }, []);
+
   const openUrl = useCallback(async (url: string) => {
     setBrowserError(null);
+    setAddedLogin(null);
     try {
       await ipc.call("browser_open", { url, accountId: null });
     } catch (error) {
@@ -191,6 +216,7 @@ export function SitesProvider({ children }: { children: ReactNode }) {
 
   const startLogin = useCallback(async (siteId: number, accountId: number) => {
     setBrowserError(null);
+    setAddedLogin(null);
     try {
       await ipc.call("login_start", { siteId, accountId });
       return true;
@@ -206,7 +232,7 @@ export function SitesProvider({ children }: { children: ReactNode }) {
       waitingJobs.current.delete(siteId);
       // One PikPak login serves every share, so every PikPak row that stopped for a login
       // goes on, including when the login was started from Settings or the share picker.
-      if (sitesRef.current.find((s) => s.id === siteId)?.domains.includes(PIKPAK_DOMAIN)) {
+      if (isPikPak(sitesRef.current, siteId)) {
         for (const job of jobsRef.current) {
           if (job.state === "Failed" && job.error?.category === "LoginRequired" && job.details?.site === "PikPak") {
             ids.add(job.id);
@@ -228,29 +254,67 @@ export function SitesProvider({ children }: { children: ReactNode }) {
   );
 
   const finishLogin = useCallback(async () => {
-    const siteId = browserRef.current.siteId;
+    if (finishing.current) return;
+    finishing.current = true;
+    setFinishingLogin(true);
+    const { siteId } = browserRef.current;
     setBrowserError(null);
     try {
-      await ipc.call("login_finish", {});
+      const account = await ipc.call("login_finish", {});
+      if (newAccount.current === account.id) newAccount.current = null;
+      if (isPikPak(sitesRef.current, siteId)) setAddedLogin(account.id);
     } catch (error) {
       setBrowserError(errorMessage(error));
       return;
+    } finally {
+      finishing.current = false;
+      setFinishingLogin(false);
     }
     if (siteId != null) await retryWaiting(siteId);
   }, [retryWaiting]);
 
   const cancelLogin = useCallback(async () => {
+    const { accountId } = browserRef.current;
     setBrowserError(null);
     try {
       await ipc.call("login_cancel", {});
+      if (accountId !== null && accountId === newAccount.current) {
+        newAccount.current = null;
+        await ipc.call("account_remove", { accountId });
+      }
     } catch (error) {
       setBrowserError(errorMessage(error));
     }
   }, []);
 
+  // PikPak tells when someone has logged in, so nobody has to say so. Other sites do not:
+  // cookies are there before the login, too.
+  const finishRef = useRef(finishLogin);
+  useEffect(() => {
+    finishRef.current = finishLogin;
+  });
+  const pikpakLoginOpen = browser.mode === "login" && isPikPak(sites, browser.siteId);
+  useEffect(() => {
+    if (!pikpakLoginOpen) return undefined;
+    let timer: number | undefined;
+    let ended = false;
+    const look = async () => {
+      const ready = await ipc.call("pikpak_login_ready", {}).catch(() => false);
+      if (ended) return;
+      if (ready) await finishRef.current();
+      if (!ended) timer = window.setTimeout(() => void look(), LOGIN_LOOK_MS);
+    };
+    timer = window.setTimeout(() => void look(), LOGIN_LOOK_MS);
+    return () => {
+      ended = true;
+      window.clearTimeout(timer);
+    };
+  }, [pikpakLoginOpen, browser.accountId]);
+
   const loginForJob = useCallback(
     async (job: JobRow, beforeBrowser: () => void): Promise<JobLoginOutcome> => {
       setBrowserError(null);
+      setAddedLogin(null);
       try {
         const knownId = await ipc.call("site_for_url", { url: job.url });
         let site: Site | undefined;
@@ -302,7 +366,11 @@ export function SitesProvider({ children }: { children: ReactNode }) {
       showStartPage,
       startLogin,
       finishLogin,
+      finishingLogin,
       cancelLogin,
+      addedLogin,
+      dismissAddedLogin,
+      markNewAccount,
       loginForJob,
     }),
     [
@@ -319,7 +387,11 @@ export function SitesProvider({ children }: { children: ReactNode }) {
       showStartPage,
       startLogin,
       finishLogin,
+      finishingLogin,
       cancelLogin,
+      addedLogin,
+      dismissAddedLogin,
+      markNewAccount,
       loginForJob,
     ],
   );

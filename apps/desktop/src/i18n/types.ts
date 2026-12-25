@@ -698,10 +698,15 @@ export interface Translations {
     tryAgain: string;
     partial: string;
     emptyShare: string;
+    emptyFolder: string;
     noMatch: string;
     clearFilter: string;
     loginNotice: string;
     loginButton: string;
+    loginBanner: (account: string) => string;
+    loginSaving: (account: string) => string;
+    loginAdded: (account: string) => string;
+    addNext: string;
     loginMissing: string;
     loginKnown: string;
     /**

@@ -66,7 +66,7 @@ use crate::methods::{method_delete, method_rename, method_set_options, methods_l
 use crate::models::Settings;
 use crate::pikpak::{
     PikPakState, job_transfer_log, pikpak_account, pikpak_account_move, pikpak_close,
-    pikpak_enqueue, pikpak_open, pikpak_quota, pikpak_sign_out,
+    pikpak_enqueue, pikpak_login_ready, pikpak_open, pikpak_quota, pikpak_sign_out,
 };
 use crate::saved_pages::{saved_page_add, saved_page_list, saved_page_remove, saved_page_rename};
 use crate::site_probe::site_probe;
@@ -286,6 +286,7 @@ pub fn run() {
             source_set_options,
             source_delete,
             pikpak_account,
+            pikpak_login_ready,
             pikpak_account_move,
             pikpak_quota,
             pikpak_sign_out,

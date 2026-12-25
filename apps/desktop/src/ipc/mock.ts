@@ -2325,6 +2325,10 @@ function pikpakSite(): Site {
   return site;
 }
 
+/** With #pikpakLogin=auto, how long after the login page opened someone has logged in on it. */
+const PIKPAK_LOGIN_MS = 2500;
+let pikpakLoginAt = 0;
+
 const pikpakSignedIn = new Set<number>();
 {
   const hash = readDebugHash();
@@ -2377,6 +2381,10 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
     case "pikpak_account":
       return pikpakAccount();
 
+    case "pikpak_login_ready":
+      if (browserState.mode !== "login") throw new Error("no login is in progress");
+      return readDebugHash().pikpakLogin === "auto" && Date.now() - pikpakLoginAt > PIKPAK_LOGIN_MS;
+
     case "pikpak_sign_out":
       pikpakSignedIn.delete((args as Commands["pikpak_sign_out"]["args"]).accountId);
       emitPikPakAccount();
@@ -2402,8 +2410,8 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
     }
 
     case "pikpak_open": {
-      const { url, passCode } = args as Commands["pikpak_open"]["args"];
-      return mockPikPakOpen(url, passCode, (event) => emit("pikpak-listing", event));
+      const { url, passCode, whole } = args as Commands["pikpak_open"]["args"];
+      return mockPikPakOpen(url, passCode, whole, (event) => emit("pikpak-listing", event));
     }
 
     case "pikpak_close":
@@ -2990,6 +2998,7 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
       const account = site.accounts.find((a) => a.id === accountId);
       if (!account) throw new Error(`account ${accountId} does not belong to site ${siteId}`);
       if (account.method.kind !== "inApp") throw new Error("only in-app accounts can use the login browser");
+      pikpakLoginAt = Date.now();
       setBrowser({ url: site.loginUrl, loading: false, mode: "login", siteId, accountId });
       return null;
     }

@@ -77,7 +77,7 @@ interface PikPakPickerProps {
 
 export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) {
   const t = useT();
-  const { account, reopen, closeShare, enqueue } = usePikPak();
+  const { account, reopen, openWhole, closeShare, enqueue } = usePikPak();
   const { settings, pickDownloadDir } = useSettings();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -92,7 +92,7 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
   const [query, setQuery] = useState("");
   const [kindChoice, setKindChoice] = useState<KindFilter | null>(null);
   const [view, setView] = useState<PikPakView>(storedView);
-  const [wholeShare, setWholeShare] = useState(false);
+  const [wholeShare, setWholeShare] = useState(session.whole);
   const [enlarged, setEnlarged] = useState<string | null>(null);
   const [scrollTo, setScrollTo] = useState<string | null>(null);
   const [passCode, setPassCode] = useState("");
@@ -229,6 +229,13 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
   }, [phase]);
 
   const close = () => dialogRef.current?.close();
+
+  function showWholeShare() {
+    setWholeShare(true);
+    if (listing?.folderOnly) openWhole();
+    // The button leaves with the line it is on.
+    dialogRef.current?.focus();
+  }
 
   function chooseView(next: PikPakView) {
     setView(next);
@@ -409,15 +416,7 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
           {focusFolderId !== null && (
             <Notice>
               <span>{t.pikpak.focusedFolder}</span>
-              <button
-                type="button"
-                className={styles.textButton}
-                onClick={() => {
-                  setWholeShare(true);
-                  // The button leaves with the line it is on.
-                  dialogRef.current?.focus();
-                }}
-              >
+              <button type="button" className={styles.textButton} onClick={showWholeShare}>
                 {t.pikpak.showWholeShare}
               </button>
             </Notice>
@@ -521,13 +520,20 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
                   ? t.pikpak.networkTitle
                   : phase === "other"
                     ? t.pikpak.otherTitle
-                    : t.pikpak.emptyShare}
+                    : listing?.folderOnly
+                      ? t.pikpak.emptyFolder
+                      : t.pikpak.emptyShare}
             </p>
             {phase === "unavailable" && <p className={styles.messageBody}>{t.pikpak.unavailableBody}</p>}
             {phase === "other" && <p className={styles.messageBody}>{problem?.message ?? session.error}</p>}
             {(phase === "network" || phase === "other") && (
               <button type="button" className={styles.secondary} onClick={() => reopen()}>
                 {t.pikpak.tryAgain}
+              </button>
+            )}
+            {phase === "empty" && listing?.folderOnly && (
+              <button type="button" className={styles.secondary} onClick={showWholeShare}>
+                {t.pikpak.showWholeShare}
               </button>
             )}
           </div>

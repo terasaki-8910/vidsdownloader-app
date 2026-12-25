@@ -3,6 +3,7 @@
 // the app has the login; a cancelled login drops that.
 import { useEffect, useRef } from "react";
 import type { View } from "../components/Sidebar";
+import { useT } from "../i18n/I18nContext";
 import { ipc } from "../ipc";
 import { nextFrame } from "../lib/frame";
 import { PIKPAK_DOMAIN, selectedAccount } from "../lib/sites";
@@ -27,7 +28,9 @@ interface PikPakLoginOptions {
 }
 
 export function usePikPakLogin({ view, showView, onNeedsSettings }: PikPakLoginOptions) {
-  const { sites, browser, startLogin } = useSites();
+  const t = useT();
+  const { sites, browser, startLogin, markNewAccount } = useSites();
+  const adding = useRef(false);
   const { holdShare, releaseShare } = usePikPak();
   const pending = useRef<PendingShare | null>(null);
 
@@ -73,7 +76,7 @@ export function usePikPakLogin({ view, showView, onNeedsSettings }: PikPakLoginO
    * `selected` is given by the picker, whose share is then held for after the login.
    * `accountId` names the account to log in; without it, the site's selected one.
    */
-  return async function loginToPikPak(selected?: string[], accountId?: number) {
+  async function login(selected?: string[], accountId?: number) {
     const share = selected ? holdShare(selected) : null;
     try {
       const site =
@@ -103,5 +106,24 @@ export function usePikPakLogin({ view, showView, onNeedsSettings }: PikPakLoginO
       pending.current = null;
       releaseShare(share);
     }
-  };
+  }
+
+  /** Adds one more account to the PikPak site and opens its login page. Rejects when it cannot be added. */
+  async function addAccount() {
+    const site = sites.find((candidate) => candidate.domains.includes(PIKPAK_DOMAIN));
+    if (!site || adding.current) return;
+    adding.current = true;
+    try {
+      const used = new Set(site.accounts.map((account) => account.label));
+      let n = site.accounts.length + 1;
+      while (used.has(t.sites.accountName(n))) n += 1;
+      const added = await ipc.call("account_add", { siteId: site.id, label: t.sites.accountName(n) });
+      markNewAccount(added.id);
+      await login(undefined, added.id);
+    } finally {
+      adding.current = false;
+    }
+  }
+
+  return { login, addAccount };
 }

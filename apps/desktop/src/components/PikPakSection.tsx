@@ -14,7 +14,12 @@ const OWN_COPIES: PikPakOwnCopies[] = ["keep", "trash", "delete"];
 /** All PikPak downloads together never open more than this. */
 const MAX_CONNECTIONS = 16;
 
-export function PikPakSection({ onLogin }: { onLogin: (accountId?: number) => void }) {
+interface PikPakSectionProps {
+  onLogin: (accountId?: number) => void;
+  onAddAccount: () => Promise<void>;
+}
+
+export function PikPakSection({ onLogin, onAddAccount }: PikPakSectionProps) {
   const t = useT();
   const filesId = useId();
   const connectionsId = useId();
@@ -93,7 +98,7 @@ export function PikPakSection({ onLogin }: { onLogin: (accountId?: number) => vo
         </p>
       </div>
 
-      {account && <PikPakAccounts account={account} onLogin={onLogin} />}
+      {account && <PikPakAccounts account={account} onLogin={onLogin} onAdd={onAddAccount} />}
     </div>
   );
 }

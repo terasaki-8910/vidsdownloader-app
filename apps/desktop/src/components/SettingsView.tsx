@@ -23,6 +23,7 @@ interface SettingsViewProps {
   onLogin: (siteId: number, accountId: number) => void;
   /** Logs a PikPak account in; without an id, the PikPak site's selected one. */
   onPikPakLogin: (accountId?: number) => void;
+  onAddPikPakAccount: () => Promise<void>;
 }
 
 const PRESETS: Preset[] = ["best", "upTo1080", "upTo720", "compatibilityH264", "audioM4a", "audioMp3"];
@@ -35,7 +36,7 @@ const AUTO_CHECKS: SourceAutoCheck[] = ["off", "hourly", "sixHours", "daily"];
  * scrolls inside the main area. Ad blocking is Windows-only for now, so its section is
  * neither listed nor shown elsewhere.
  */
-export function SettingsView({ section, onChangeSection, onLogin, onPikPakLogin }: SettingsViewProps) {
+export function SettingsView({ section, onChangeSection, onLogin, onPikPakLogin, onAddPikPakAccount }: SettingsViewProps) {
   const t = useT();
   const titleId = useId();
 
@@ -77,7 +78,7 @@ export function SettingsView({ section, onChangeSection, onLogin, onPikPakLogin 
             ) : current === "sites" ? (
               <SitesSection onLogin={onLogin} />
             ) : current === "pikpak" ? (
-              <PikPakSection onLogin={onPikPakLogin} />
+              <PikPakSection onLogin={onPikPakLogin} onAddAccount={onAddPikPakAccount} />
             ) : current === "adblock" ? (
               <AdBlockSection />
             ) : current === "updates" ? (

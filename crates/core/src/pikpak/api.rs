@@ -27,6 +27,8 @@ use crate::queue::CancelToken;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const REFRESH_AHEAD_S: i64 = 5 * 60;
 const DEFAULT_EXPIRES_IN_S: u64 = 7200;
+/// How long to wait, in ticks, for another copy of the app to store the login it renewed.
+const STORE_TICKS: u32 = 3;
 /// How often one request is repeated with a new captcha token or session.
 const MAX_REPEATS: u32 = 2;
 /// Waits, in ticks, between the tries of a request that met transient trouble.
@@ -95,6 +97,8 @@ pub struct ShareAccess {
     pub title: Option<String>,
     /// Empty for a share without a password.
     pub pass_code_token: String,
+    /// The first files and folders of the share's root, as they come with the share.
+    pub root: FolderPage,
 }
 
 impl fmt::Debug for ShareAccess {
@@ -400,6 +404,7 @@ impl PikPakClient {
             share_id: share_id.to_owned(),
             title: (!title.is_empty()).then(|| title.to_owned()),
             pass_code_token: text(&body["pass_code_token"]).to_owned(),
+            root: FolderPage::from_body(&body),
         })
     }
 
@@ -432,6 +437,33 @@ impl PikPakClient {
         let body = self.call(Call::get("/drive/v1/share/detail", &query), cancel)?;
         check_share_status(&body)?;
         Ok(FolderPage::from_body(&body))
+    }
+
+    /// What the share says about one file or folder: a page with only that entry, or an empty
+    /// one when the answer does not say what it is.
+    pub(super) fn share_entry(
+        &self,
+        access: &ShareAccess,
+        id: &str,
+        cancel: &CancelToken,
+    ) -> Result<FolderPage, PikPakError> {
+        let query = [
+            ("share_id", access.share_id.as_str()),
+            ("file_id", id),
+            ("pass_code_token", access.pass_code_token.as_str()),
+        ];
+        let mut body = self.call(Call::get("/drive/v1/share/file_info", &query), cancel)?;
+        check_share_status(&body)?;
+        let info = body["file_info"].take();
+        let told = ["kind", "name"]
+            .iter()
+            .all(|key| !text(&info[*key]).is_empty());
+        let files = if told && text(&info["id"]) == id {
+            vec![info]
+        } else {
+            Vec::new()
+        };
+        Ok(FolderPage::from_body(&json!({ "files": files })))
     }
 
     /// A URL that serves the complete file: the app's earlier copy in the user's drive, the
@@ -913,17 +945,52 @@ impl PikPakClient {
         if session.access_token != stale {
             return Ok(());
         }
+        let session = match self.renewed_elsewhere(&session) {
+            Some(stored) => {
+                self.take_over(stored.clone());
+                if stored.expires_at.saturating_sub(unix_now()) > REFRESH_AHEAD_S {
+                    return Ok(());
+                }
+                stored
+            }
+            None => session,
+        };
         match self.request_session(&session.refresh_token, cancel) {
             Ok(renewed) => {
                 self.adopt(renewed);
                 Ok(())
             }
             Err(PikPakError::LoginExpired) => {
+                // Another copy may have been faster and still be storing what it got.
+                for tick in 0..=STORE_TICKS {
+                    if tick > 0 {
+                        wait(self.tick, cancel)?;
+                    }
+                    if let Some(stored) = self.renewed_elsewhere(&session) {
+                        self.take_over(stored);
+                        return Ok(());
+                    }
+                }
                 self.forget();
                 Err(PikPakError::LoginExpired)
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// The stored login, if it is newer than `session`: a second copy of the app that uses the
+    /// same data has renewed it. A refresh token works once, so the one this copy has is dead
+    /// then, and the login must be neither given up nor removed from the disk. An older one on
+    /// the disk is there when this copy could not store its own.
+    fn renewed_elsewhere(&self, session: &Session) -> Option<Session> {
+        self.sessions
+            .load()
+            .filter(|stored| stored.expires_at > session.expires_at)
+    }
+
+    fn take_over(&self, stored: Session) {
+        *lock(&self.session) = Some(stored);
+        *lock(&self.captcha) = Captcha::default();
     }
 
     /// POST /v1/auth/token. `LoginExpired` means PikPak says the token is no good.

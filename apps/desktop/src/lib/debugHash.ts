@@ -28,7 +28,8 @@
 // #view=methods, #mockCollectMethods=empty, #methodsMenu=<kind>-<id>, and
 // #methodsDialog=<kind>-<id>. #pikpak=open|password|unavailable|network|partial|empty|huge opens
 // the PikPak share picker, #pikpakAccount=in starts logged in to PikPak, #pikpakAccounts=<n> gives
-// PikPak n accounts of which the first two are logged in, and #pikpakRetry=1 adds downloads
+// PikPak n accounts of which the first two are logged in, #pikpakLogin=auto logs in on an open
+// PikPak login page by itself after a moment, and #pikpakRetry=1 adds downloads
 // waiting to retry and for their turn and one waiting for the daily limit to reset
 // (#settings=pikpak shows the settings). Read once on mount.
 import type { Language, Theme } from "../ipc/contract";
@@ -133,6 +134,8 @@ export interface DebugHashState {
   pikpakAccountIn?: boolean;
   /** Mock backend only: PikPak has this many accounts, the first two logged in. */
   pikpakAccounts?: number;
+  /** Mock backend only: "auto" logs in on an open PikPak login page after a moment. */
+  pikpakLogin?: "auto";
   /** Mock backend only: PikPak downloads waiting to try again (job 17, with its record) and for a turn (18). */
   pikpakRetry?: boolean;
 }
@@ -258,6 +261,7 @@ export function readDebugHash(): DebugHashState {
   const pikpak = params.get("pikpak");
   if (pikpak && (MOCK_PIKPAKS as string[]).includes(pikpak)) state.pikpak = pikpak as MockPikPak;
   if (params.get("pikpakAccount") === "in") state.pikpakAccountIn = true;
+  if (params.get("pikpakLogin") === "auto") state.pikpakLogin = "auto";
   const pikpakAccounts = params.get("pikpakAccounts");
   if (pikpakAccounts && /^[1-9]\d?$/.test(pikpakAccounts)) state.pikpakAccounts = Number(pikpakAccounts);
   if (params.get("pikpakRetry") === "1") state.pikpakRetry = true;

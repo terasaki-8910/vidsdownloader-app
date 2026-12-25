@@ -54,7 +54,7 @@ import { readDebugHash } from "../lib/debugHash";
 import { formatSlashDate } from "../lib/format";
 import { nextFrame } from "../lib/frame";
 import { defaultSavedPageName, savedPageUrl } from "../lib/savedPages";
-import { selectedAccount, siteForUrl, siteHomeUrl, siteStartStatus } from "../lib/sites";
+import { PIKPAK_DOMAIN, selectedAccount, siteForUrl, siteHomeUrl, siteStartStatus } from "../lib/sites";
 import { registerFailureText } from "../lib/sources";
 import { errorMessage, normalizeUrl } from "../lib/url";
 import { useJobs } from "../state/JobsContext";
@@ -107,6 +107,10 @@ function pickSelectionChecks(plan: PickSelection, state: CollectState): Record<s
 interface BrowserViewProps {
   /** Opens Settings > Sites (to add a site). */
   onOpenSites: () => void;
+  /** Adds one more PikPak account and opens its login page. */
+  onAddPikPakAccount: () => Promise<void>;
+  /** Goes back to where the login that has ended was started. */
+  onLeaveLogin: () => void;
 }
 
 /**
@@ -115,14 +119,26 @@ interface BrowserViewProps {
  * not part of this DOM), so the stage reports its rectangle with
  * browser_set_bounds. With no page open the stage shows the site list instead.
  */
-export function BrowserView({ onOpenSites }: BrowserViewProps) {
+export function BrowserView({ onOpenSites, onAddPikPakAccount, onLeaveLogin }: BrowserViewProps) {
   const t = useT();
   const { settings } = useSettings();
   const { enqueue, enqueuePageImages, enqueuePageMedia } = useJobs();
   const { openShare } = usePikPak();
   const { flowRequest } = useNavigation();
-  const { sites, browser, browserError, openUrl, showStartPage, finishLogin, cancelLogin, collectRequest, clearCollectRequest } =
-    useSites();
+  const {
+    sites,
+    browser,
+    browserError,
+    openUrl,
+    showStartPage,
+    finishLogin,
+    finishingLogin,
+    cancelLogin,
+    addedLogin,
+    dismissAddedLogin,
+    collectRequest,
+    clearCollectRequest,
+  } = useSites();
   const { sources, phase: sourcePhase, registerFromCollect } = useSources();
 
   const stageRef = useRef<HTMLDivElement>(null);
@@ -131,7 +147,7 @@ export function BrowserView({ onOpenSites }: BrowserViewProps) {
   const [draft, setDraft] = useState(browser.url ?? "");
   const [localError, setLocalError] = useState<string | null>(null);
   const [added, setAdded] = useState(false);
-  const [finishing, setFinishing] = useState(false);
+  const addNextRef = useRef<HTMLButtonElement>(null);
   const [collect, setCollect] = useState<CollectState | null>(null);
   const [selectedUrls, setSelectedUrls] = useState<Record<string, boolean>>({});
   // The element picker ("pick from the page"): where it is, the link that was pressed (waiting for
@@ -1204,13 +1220,19 @@ ${collect.shape}` : null;
     }
   }
 
-  async function done() {
-    if (finishing) return;
-    setFinishing(true);
+  // What was said about an earlier login is over once the browser is opened anew.
+  useEffect(() => dismissAddedLogin(), [dismissAddedLogin]);
+
+  // The page that had the keyboard is gone; the way on is the next account.
+  useEffect(() => {
+    if (addedLogin !== null) addNextRef.current?.focus();
+  }, [addedLogin]);
+
+  async function addNext() {
     try {
-      await finishLogin();
-    } finally {
-      setFinishing(false);
+      await onAddPikPakAccount();
+    } catch (error) {
+      setLocalError(errorMessage(error));
     }
   }
 
@@ -1225,6 +1247,14 @@ ${collect.shape}` : null;
   const pageActionsShown = pageOpen && !isLogin;
   const pageSaved = browser.url !== null && savedPages.some((page) => page.url === savedPageUrl(browser.url ?? ""));
   const loginSiteName = site?.name ?? (browser.url ? safeHost(browser.url) : "");
+  const pikpakAccounts = sites.find((candidate) => candidate.domains.includes(PIKPAK_DOMAIN))?.accounts ?? [];
+  /** The account's name in the PikPak list; null when it is not one of that list. */
+  const pikpakLabel = (id: number | null) => {
+    const index = pikpakAccounts.findIndex((candidate) => candidate.id === id);
+    return index < 0 ? null : pikpakAccounts[index].label || t.sites.accountName(index + 1);
+  };
+  const pikpakLogin = isLogin ? pikpakLabel(browser.accountId) : null;
+  const addedLabel = isLogin ? null : pikpakLabel(addedLogin);
   const message =
     localError ??
     (browserError === PIKPAK_LOGIN_MISSING
@@ -1367,12 +1397,37 @@ ${collect.shape}` : null;
       {isLogin && (
         <div className={styles.loginBanner} role="status">
           <KeyRound size={16} aria-hidden className={styles.bannerIcon} />
-          <span className={styles.bannerText}>{t.browser.loginBanner(loginSiteName)}</span>
-          <button type="button" className={styles.ghost} onClick={() => void cancelLogin()}>
+          <span className={styles.bannerText}>
+            {pikpakLogin === null
+              ? t.browser.loginBanner(loginSiteName)
+              : finishingLogin
+                ? t.pikpak.loginSaving(pikpakLogin)
+                : t.pikpak.loginBanner(pikpakLogin)}
+          </span>
+          <button type="button" className={styles.ghost} onClick={() => void cancelLogin()} disabled={finishingLogin}>
             {t.browser.loginCancel}
           </button>
-          <button type="button" className={styles.primary} onClick={() => void done()} disabled={finishing}>
+          <button
+            type="button"
+            // PikPak's login is noticed by itself; the button is there if that fails.
+            className={pikpakLogin === null ? styles.primary : styles.secondary}
+            onClick={() => void finishLogin()}
+            disabled={finishingLogin}
+          >
             {t.browser.loginDone}
+          </button>
+        </div>
+      )}
+
+      {addedLabel !== null && (
+        <div className={styles.loginBanner} role="status">
+          <Check size={16} aria-hidden className={styles.bannerIcon} />
+          <span className={styles.bannerText}>{t.pikpak.loginAdded(addedLabel)}</span>
+          <button type="button" className={styles.ghost} onClick={onLeaveLogin}>
+            {t.common.close}
+          </button>
+          <button type="button" ref={addNextRef} className={styles.primary} onClick={() => void addNext()}>
+            {t.pikpak.addNext}
           </button>
         </div>
       )}

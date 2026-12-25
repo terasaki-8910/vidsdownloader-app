@@ -37,8 +37,10 @@ pub use api::{DownloadLink, Endpoints, PikPakClient, Session, SessionStore, Shar
 pub use copies::{Copies, CopyStore, OwnCopy, Quota};
 pub use job::{Downloader, Grant, Limits, LinkSource};
 pub use kind::file_kind;
-pub use listing::{FolderEntry, FolderPage, ShareFolder, TreeBatch, list_tree};
-pub use share_url::parse_share_url;
+pub use listing::{
+    FolderEntry, FolderPage, ShareFolder, Start, TreeBatch, find_start, list_tree, nameless,
+};
+pub use share_url::{parse_share_url, share_page_url};
 pub use sign::{WEB_LOGIN_KEY, new_device_id};
 pub use target::discard_partial;
 
@@ -62,8 +64,14 @@ pub enum FileKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareRef {
     pub share_id: String,
-    /// Every other id-like part of the URL (path segments after the share id, then query
-    /// values), in order. One of them may name the folder or the file the page was showing.
+    /// The ids the URL's path names, from the share's root down: folders, and at the end
+    /// perhaps a file. Empty when the path names none.
+    pub path: Vec<String>,
+    /// Whether `path` starts in the root for sure. A single id written plainly may belong to a
+    /// folder further down.
+    pub from_root: bool,
+    /// Every id-like part of the URL (path segments after the share id, then query values),
+    /// in order. One of them may name the folder or the file the page was showing.
     pub hints: Vec<String>,
 }
 

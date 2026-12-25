@@ -82,6 +82,8 @@ function AppShell() {
   const [mediaChoiceJob, setMediaChoiceJob] = useState<JobRow | null>(null);
   const [flowRequest, setFlowRequest] = useState<{ id: number; seq: number } | null>(null);
   const flowRequestSeq = useRef(0);
+  /** Where the login in the browser was started: closing its end goes back there. */
+  const loginFrom = useRef<View>("downloads");
 
   const urlFieldRef = useRef<HTMLTextAreaElement>(null);
   const appliedSettingsHash = useRef(false);
@@ -185,7 +187,7 @@ function AppShell() {
     }
   }, [jobs, selectedJobId]);
 
-  const loginToPikPak = usePikPakLogin({
+  const pikpakLogin = usePikPakLogin({
     view,
     showView: (next) => {
       setSheetOpen(false);
@@ -211,6 +213,7 @@ function AppShell() {
 
   /** Opens the browser on an account's login page (from Settings > Sites). */
   async function handleStartLogin(siteId: number, accountId: number) {
+    loginFrom.current = "settings";
     setSheetOpen(false);
     setView("browser");
     // Let the browser destination mount and report its bounds first.
@@ -242,6 +245,7 @@ function AppShell() {
 
   /** A queue row stopped for a login: log in, then the row is retried by itself. */
   async function handleLoginJob(job: JobRow) {
+    loginFrom.current = "downloads";
     const outcome = await loginForJob(job, () => {
       setSheetOpen(false);
       setView("browser");
@@ -302,13 +306,24 @@ function AppShell() {
           ) : view === "methods" ? (
             <MethodsView />
           ) : view === "browser" ? (
-            <BrowserView onOpenSites={() => openSettings("sites")} />
+            <BrowserView
+              onOpenSites={() => openSettings("sites")}
+              onAddPikPakAccount={pikpakLogin.addAccount}
+              onLeaveLogin={() => setView(loginFrom.current)}
+            />
           ) : (
             <SettingsView
               section={settingsSection}
               onChangeSection={setSettingsSection}
               onLogin={(siteId, accountId) => void handleStartLogin(siteId, accountId)}
-              onPikPakLogin={(accountId) => void loginToPikPak(undefined, accountId)}
+              onPikPakLogin={(accountId) => {
+                loginFrom.current = "settings";
+                void pikpakLogin.login(undefined, accountId);
+              }}
+              onAddPikPakAccount={() => {
+                loginFrom.current = "settings";
+                return pikpakLogin.addAccount();
+              }}
             />
           )}
 
@@ -337,7 +352,7 @@ function AppShell() {
               setSheetOpen(false);
               setView("downloads");
             }}
-            onLogin={(selected) => void loginToPikPak(selected)}
+            onLogin={(selected) => void pikpakLogin.login(selected)}
           />
         )}
         <UpdateDialogHost />

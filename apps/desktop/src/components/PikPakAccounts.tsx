@@ -67,9 +67,12 @@ function useQuotas(signedInIds: number[]): Record<number, PikPakQuota> {
 export function PikPakAccounts({
   account,
   onLogin,
+  onAdd,
 }: {
   account: PikPakAccount;
   onLogin: (accountId?: number) => void;
+  /** Adds an account and opens its login page. */
+  onAdd: () => Promise<void>;
 }) {
   const t = useT();
   const headingId = useId();
@@ -77,7 +80,6 @@ export function PikPakAccounts({
   const { signOut } = usePikPak();
   const [confirming, setConfirming] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const adding = useRef(false);
   const pendingFocus = useRef<PendingFocus | null>(null);
   const arrows = useRef(new Map<string, HTMLButtonElement>());
   const menus = useRef(new Map<number, RowMenuHandle>());
@@ -129,19 +131,6 @@ export function PikPakAccounts({
       setError(t.sites.failed(errorMessage(e)));
       return false;
     }
-  }
-
-  async function add() {
-    if (!site || adding.current) return;
-    adding.current = true;
-    const used = new Set(site.accounts.map((candidate) => candidate.label));
-    let n = site.accounts.length + 1;
-    while (used.has(t.sites.accountName(n))) n += 1;
-    await run(async () => {
-      const added = await ipc.call("account_add", { siteId: site.id, label: t.sites.accountName(n) });
-      onLogin(added.id);
-    });
-    adding.current = false;
   }
 
   async function move(id: number, up: boolean) {
@@ -213,7 +202,7 @@ export function PikPakAccounts({
       )}
 
       {site && (
-        <button type="button" className={`${settingsStyles.secondaryButton} ${styles.add}`} onClick={() => void add()}>
+        <button type="button" className={`${settingsStyles.secondaryButton} ${styles.add}`} onClick={() => void run(onAdd)}>
           {t.sites.addAccount}
         </button>
       )}

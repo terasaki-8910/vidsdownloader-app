@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Emitter, State, Url};
+use tauri::{AppHandle, Emitter, Manager, State, Url};
 use tauri_plugin_dialog::DialogExt;
 use vids_core::pikpak::SITE_NAME;
 
@@ -33,7 +33,7 @@ pub async fn site_remove(
         return Err("built-in sites cannot be removed".to_owned());
     }
     for account in &site.accounts {
-        state.browser.delete_account_data(&app, account.id)?;
+        state.browser.delete_account_data(&app, account.id).await?;
     }
     sites::remove_site(&lock_recover(&state.store), site_id)?;
     emit_sites(&app, &state)
@@ -73,7 +73,7 @@ pub async fn account_remove(
     if site.accounts.len() == 1 {
         return Err("a site's last account cannot be removed".to_owned());
     }
-    state.browser.delete_account_data(&app, account_id)?;
+    state.browser.delete_account_data(&app, account_id).await?;
     if site.name == SITE_NAME {
         state.pikpak.sign_out(account_id);
     }
@@ -319,6 +319,13 @@ pub async fn login_finish(app: AppHandle, state: State<'_, AppState>) -> Result<
         now,
     )?;
     state.browser.start_page(&app)?;
+    // The keyboard was in the page that is gone now.
+    if let Some(main) = app.get_webview("main")
+        && main.window().is_focused().unwrap_or(false)
+        && let Err(error) = main.set_focus()
+    {
+        eprintln!("could not move the focus back to the app: {error}");
+    }
     emit_sites(&app, &state)?;
     Ok(account)
 }

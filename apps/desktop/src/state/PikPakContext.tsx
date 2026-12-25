@@ -18,6 +18,8 @@ export interface PikPakSession {
   files: PikPakFile[];
   /** pikpak_open is on its way; `listing` may still be the previous try's. */
   opening: boolean;
+  /** All of the share was asked for, although the URL points at one of its folders. */
+  whole: boolean;
   /** pikpak_open itself was rejected. */
   error: string | null;
 }
@@ -27,6 +29,8 @@ export interface PikPakShare {
   url: string;
   selected: string[];
   passCode: string | null;
+  /** All of the share, although the URL points at one of its folders. */
+  whole: boolean;
 }
 
 interface PikPakContextValue {
@@ -37,6 +41,8 @@ interface PikPakContextValue {
   openShare: (url: string) => void;
   /** Opens the current share again: with its password, or another try. */
   reopen: (passCode?: string) => void;
+  /** Reads all of the share of which only the URL's folder was read. */
+  openWhole: () => void;
   /** Closes the picker and moves on to the next waiting share. */
   closeShare: () => void;
   /** Closes the picker for a login; the waiting shares stay where they are. */
@@ -59,6 +65,7 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
   const current = useRef<PikPakSession | null>(null);
   const token = useRef<string | null>(null);
   const passCode = useRef<string | null>(null);
+  const whole = useRef(false);
   const waiting = useRef<PikPakShare[]>([]);
   const nextKey = useRef(1);
   // The newest pikpak_open; an older one that resolves later closes its own listing.
@@ -118,7 +125,11 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
       inFlight.current = true;
       early.current = [];
       try {
-        const result = await ipc.call("pikpak_open", { url, passCode: passCode.current });
+        const result = await ipc.call("pikpak_open", {
+          url,
+          passCode: passCode.current,
+          whole: whole.current,
+        });
         if (run !== attempt.current) {
           void ipc.call("pikpak_close", { token: result.token }).catch(() => {});
           return;
@@ -151,6 +162,7 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
     (share: PikPakShare) => {
       drop();
       passCode.current = share.passCode;
+      whole.current = share.whole;
       commit({
         key: nextKey.current++,
         url: share.url,
@@ -158,6 +170,7 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
         listing: null,
         files: [],
         opening: true,
+        whole: share.whole,
         error: null,
       });
       void load(share.url);
@@ -172,7 +185,7 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
 
   const openShare = useCallback(
     (url: string) => {
-      const share = { url: url.trim(), selected: [], passCode: null };
+      const share = { url: url.trim(), selected: [], passCode: null, whole: false };
       if (!current.current) start(share);
       else if (current.current.url !== share.url && !waiting.current.some((other) => other.url === share.url)) {
         waiting.current.push(share);
@@ -188,11 +201,16 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
       drop();
       if (nextPassCode !== undefined) passCode.current = nextPassCode;
       // The previous try's listing stays, so the password field does not blink away.
-      commit({ ...open, files: [], opening: true, error: null });
+      commit({ ...open, files: [], opening: true, whole: whole.current, error: null });
       void load(open.url);
     },
     [commit, drop, load],
   );
+
+  const openWhole = useCallback(() => {
+    whole.current = true;
+    reopen();
+  }, [reopen]);
 
   const closeShare = useCallback(() => {
     if (!current.current) return;
@@ -205,7 +223,7 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
     (selected: string[]): PikPakShare | null => {
       const open = current.current;
       if (!open) return null;
-      const held = { url: open.url, selected, passCode: passCode.current };
+      const held = { url: open.url, selected, passCode: passCode.current, whole: whole.current };
       drop();
       commit(null);
       return held;
@@ -239,8 +257,8 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<PikPakContextValue>(
-    () => ({ session, account, openShare, reopen, closeShare, holdShare, releaseShare, enqueue, signOut }),
-    [session, account, openShare, reopen, closeShare, holdShare, releaseShare, enqueue, signOut],
+    () => ({ session, account, openShare, reopen, openWhole, closeShare, holdShare, releaseShare, enqueue, signOut }),
+    [session, account, openShare, reopen, openWhole, closeShare, holdShare, releaseShare, enqueue, signOut],
   );
 
   return <PikPakContext.Provider value={value}>{children}</PikPakContext.Provider>;

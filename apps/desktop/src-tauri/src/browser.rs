@@ -193,9 +193,29 @@ pub struct BrowserManager {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     tools: Arc<ToolManager>,
     session: Mutex<Session>,
+    /// Held while the view is opened, emptied or closed. Never taken on the main thread, which
+    /// creates the view.
     operations: Mutex<()>,
     helper_sequence: AtomicU64,
     last_refresh: Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+}
+
+/// How long the browser's processes may still use the folder of a page that was just closed.
+const FOLDER_IN_USE: Duration = Duration::from_secs(10);
+
+/// Deletes a folder, trying again for a while when something still uses a file in it.
+async fn delete_folder(path: &Path, patience: Duration) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    loop {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if start.elapsed() < patience => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(format!("could not delete {}: {error}", path.display())),
+        }
+    }
 }
 
 impl BrowserManager {
@@ -433,6 +453,8 @@ impl BrowserManager {
     }
 
     pub fn start_page(&self, app: &AppHandle) -> Result<(), String> {
+        // A page that is still being opened would show up after this.
+        let _operation = lock_recover(&self.operations);
         let webview = {
             let mut session = lock_recover(&self.session);
             session.page_open = false;
@@ -458,6 +480,7 @@ impl BrowserManager {
     }
 
     pub fn close_account_view(&self, app: &AppHandle, account_id: i64) -> Result<(), String> {
+        let _operation = lock_recover(&self.operations);
         let view = {
             let mut session = lock_recover(&self.session);
             if session
@@ -486,22 +509,14 @@ impl BrowserManager {
         Ok(())
     }
 
-    pub fn delete_account_data(&self, app: &AppHandle, account_id: i64) -> Result<(), String> {
+    pub async fn delete_account_data(
+        &self,
+        app: &AppHandle,
+        account_id: i64,
+    ) -> Result<(), String> {
         self.close_account_view(app, account_id)?;
         let path = self.profile_path(BrowserProfile::Account(account_id));
-        for attempt in 0..3 {
-            match fs::remove_dir_all(&path) {
-                Ok(()) => return Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(_) if attempt < 2 => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => {
-                    return Err(format!("could not delete {}: {error}", path.display()));
-                }
-            }
-        }
-        unreachable!("the deletion loop returns on its last attempt")
+        delete_folder(&path, FOLDER_IN_USE).await
     }
 
     pub async fn cookies_for_site(
@@ -2015,6 +2030,39 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Other systems delete a file that is in use.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_folder_still_in_use_is_deleted_once_it_is_free() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("7");
+        fs::create_dir(&path).unwrap();
+        let in_use = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(path.join("Cookies"))
+            .unwrap();
+        assert!(
+            delete_folder(&path, Duration::from_millis(250))
+                .await
+                .is_err()
+        );
+        assert!(path.exists());
+
+        let free = async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(in_use);
+        };
+        let (deleted, ()) = tokio::join!(delete_folder(&path, Duration::from_secs(20)), free);
+        deleted.unwrap();
+        assert!(!path.exists());
+        // Nothing there: nothing to do.
+        delete_folder(&path, Duration::ZERO).await.unwrap();
+    }
 
     #[test]
     fn netscape_writer_formats_domain_http_only_session_and_tabs() {
