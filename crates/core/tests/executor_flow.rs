@@ -18,6 +18,7 @@ use vids_core::executor::{
 };
 use vids_core::filters::Filter;
 use vids_core::naming::{NameTemplate, OptionalPart, Part, TargetOs, Token};
+use vids_core::page_link::page_mark;
 use vids_core::queue::{
     AlreadySaved, CancelToken, JobFailure, JobId, JobOutcome, ListEntry, Queue, QueueEvent,
 };
@@ -30,7 +31,8 @@ const RECORD_ENV: &str = "VIDS_EXECUTOR_TEST_RECORD";
 const PID_ENV: &str = "VIDS_EXECUTOR_TEST_PID";
 const ARGS_ENV: &str = "VIDS_EXECUTOR_TEST_ARGS";
 const HELPER: &str = "fake_ytdlp";
-const HANG: Duration = Duration::from_secs(10);
+/// Every test starts processes, and all tests start at once: a busy PC needs a while.
+const HANG: Duration = Duration::from_secs(30);
 
 const DOWNLOAD_STDOUT: &str = include_str!("fixtures/ytdlp/download_bbb_240p.stdout");
 const DOWNLOAD_STDERR: &str = include_str!("fixtures/ytdlp/download_bbb_240p.stderr");
@@ -124,6 +126,43 @@ fn fake_probe(mode: &str, args: &[OsString]) -> ! {
                             "url": "not-an-http-url"
                         }
                     ]
+                })
+            );
+            io::stdout().flush().unwrap();
+            std::process::exit(0);
+        }
+        "page-list" => {
+            println!(
+                "{}",
+                json!({
+                    "_type": "playlist",
+                    "extractor_key": "Generic",
+                    "webpage_url": "https://landed.example/many/2",
+                    "entries": [
+                        {
+                            "id": "2-1",
+                            "url": "https://landed.example/preview/11.mp4",
+                            "webpage_url": "https://landed.example/many/2"
+                        },
+                        {"id": "2-2", "webpage_url": "https://landed.example/many/2"}
+                    ]
+                })
+            );
+            io::stdout().flush().unwrap();
+            std::process::exit(0);
+        }
+        "page-file" => {
+            // What the generic extractor makes of any link that ends in "/hogehoge&", or of
+            // a file with a signed address.
+            println!(
+                "{}",
+                json!({
+                    "id": args.last().unwrap().to_string_lossy().rsplit('/').next().unwrap(),
+                    "title": "Movie",
+                    "extractor_key": "Generic",
+                    "extractor": "generic",
+                    "webpage_url": args.last().unwrap().to_string_lossy(),
+                    "ext": "mp4"
                 })
             );
             io::stdout().flush().unwrap();
@@ -359,7 +398,7 @@ fn fake_download(mode: &str, args: &[OsString]) -> ! {
     }
     assert!(matches!(
         mode,
-        "ok" | "ok-niconico" | "playlist-item" | "page-media"
+        "ok" | "ok-niconico" | "playlist-item" | "page-media" | "page-file"
     ));
     if mode == "playlist-item" {
         assert_eq!(
@@ -389,7 +428,15 @@ fn fake_download(mode: &str, args: &[OsString]) -> ! {
     fs::create_dir_all(&home).unwrap();
     let final_path = match mode {
         "playlist-item" => home.join("Playlist Entry [entry-2].mp4"),
-        "page-media" => home.join("Sample player page [x36xhzz].mp4"),
+        "page-media" | "page-file" => {
+            let info_path = argument_value(args, "--load-info-json").expect("info JSON path");
+            let info: Value = serde_json::from_slice(&fs::read(info_path).unwrap()).unwrap();
+            home.join(format!(
+                "{} [{}].mp4",
+                info["title"].as_str().unwrap(),
+                info["id"].as_str().unwrap()
+            ))
+        }
         _ => home.join("Big Buck Bunny [YE7VzlLtp-4].mp4"),
     };
     fs::write(&final_path, b"fake video").unwrap();
@@ -782,7 +829,11 @@ async fn page_media_uses_only_page_facts_for_site_uploader_date_and_naming() {
 
     assert_eq!(done.state, JobState::Done, "{:#?}", done.outcome);
     let output = done.outcome.unwrap().unwrap().output_path.unwrap();
-    assert!(output.ends_with("Sample player page [x36xhzz].mp4"));
+    let mark = page_mark("https://www.example.com/player");
+    assert!(
+        output.ends_with(&format!("Sample player page [x36xhzz-{mark}].mp4")),
+        "{output}"
+    );
     let details = done
         .events
         .iter()
@@ -1103,6 +1154,7 @@ async fn playlist_probe_returns_ordered_child_jobs() {
             ],
             list_total: Some(3),
             already_saved: None,
+            noticed_on: None,
         }
     );
     assert_eq!(fs::read_to_string(record).unwrap(), "probe\n");
@@ -2040,4 +2092,122 @@ async fn a_list_probe_that_runs_too_long_ends_yt_dlp_and_fails_as_network() {
     assert!(started.elapsed() < Duration::from_secs(8));
     let pid: u32 = fs::read_to_string(&pid_path).unwrap().parse().unwrap();
     assert_gone(pid).await;
+}
+
+/// Runs one job to its end and returns what it did.
+async fn outcome_of(queue: &Queue<YtDlpExecutor>, url: &str, options: Value) -> JobOutcome {
+    let events = queue.subscribe();
+    let id = queue.enqueue(url, options);
+    let done = finished(events, id).await;
+    assert_eq!(done.state, JobState::Done, "{:#?}", done.outcome);
+    done.outcome.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn pages_whose_addresses_end_alike_are_different_videos() {
+    let harness = Harness::new();
+    let queue = harness.queue("page-file");
+    let first = "https://www.hogehoge.example/?l=one/hogehoge&";
+    let second = "https://www.hogehoge.example/?l=two/hogehoge&";
+
+    let saved = outcome_of(&queue, first, harness.options(false, None)).await;
+    let other = outcome_of(&queue, second, harness.options(false, None)).await;
+    let again = outcome_of(&queue, first, harness.options(false, None)).await;
+
+    let path = saved.output_path.expect("the first is saved");
+    assert_ne!(
+        other.output_path, None,
+        "the second is no copy of the first"
+    );
+    assert_ne!(other.output_path.as_deref(), Some(path.as_str()));
+    assert_eq!(again.already_saved.map(|saved| saved.path), Some(path));
+    assert_eq!(harness.library_len(), 2);
+}
+
+#[tokio::test]
+async fn a_files_signature_is_no_part_of_its_id() {
+    let harness = Harness::new();
+    let queue = harness.queue("page-file");
+    let ask = |url: &'static str| outcome_of(&queue, url, harness.options(false, None));
+
+    let saved = ask("https://cdn.example/v/clip.mp4?sig=1").await;
+    let again = ask("https://cdn.example/v/clip.mp4?sig=2").await;
+
+    let path = saved.output_path.expect("the first is saved");
+    let mark = page_mark("https://cdn.example/v/clip.mp4");
+    assert!(
+        path.ends_with(&format!("Movie [clip.mp4-{mark}].mp4")),
+        "{path}"
+    );
+    assert_eq!(again.already_saved.map(|saved| saved.path), Some(path));
+}
+
+#[tokio::test]
+async fn a_shared_id_recorded_by_an_earlier_version_counts_only_for_its_page() {
+    let harness = Harness::new();
+    let earlier = harness.saved_file("Movie [hogehoge&].mp4");
+    harness
+        .store
+        .lock()
+        .unwrap()
+        .add_library_item(
+            NewLibraryItem {
+                job_id: None,
+                site: Some("Generic".to_owned()),
+                video_id: Some("hogehoge&".to_owned()),
+                url: Some("https://www.hogehoge.example/?l=one/hogehoge&".to_owned()),
+                title: None,
+                uploader: None,
+                published_at: None,
+                duration_s: None,
+                path: earlier.to_string_lossy().into_owned(),
+                comments_path: None,
+                size_bytes: None,
+            },
+            SAVED_AT,
+        )
+        .unwrap();
+    let queue = harness.queue("page-file");
+    let ask = |url: &'static str| outcome_of(&queue, url, harness.options(false, None));
+
+    let same = ask("https://hogehoge.example/?l=one/hogehoge&").await;
+    let other = ask("https://www.hogehoge.example/?l=two/hogehoge&").await;
+
+    assert_eq!(
+        same.already_saved,
+        Some(AlreadySaved {
+            saved_at: Some(SAVED_AT),
+            file_missing: false,
+            path: earlier.to_string_lossy().into_owned(),
+        })
+    );
+    assert_eq!(other.already_saved, None);
+    assert!(other.output_path.is_some());
+}
+
+#[tokio::test]
+async fn videos_merely_noticed_on_a_page_name_the_page() {
+    let harness = Harness::new();
+    let outcome = outcome_of(
+        &harness.queue("page-list"),
+        "https://example.test/out/2",
+        harness.options(false, None),
+    )
+    .await;
+    let targets = outcome
+        .entries
+        .iter()
+        .map(|entry| (entry.url.as_str(), entry.playlist_item));
+    assert_eq!(
+        targets.collect::<Vec<_>>(),
+        [
+            ("https://landed.example/preview/11.mp4", None),
+            ("https://example.test/out/2", Some(2)),
+        ],
+        "never the page itself, which would make the same list again"
+    );
+    assert_eq!(
+        outcome.noticed_on.as_deref(),
+        Some("https://landed.example/many/2")
+    );
 }

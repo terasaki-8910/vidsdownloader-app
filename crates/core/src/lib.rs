@@ -18,6 +18,7 @@ pub mod naming;
 pub mod niconico_guest;
 pub mod page_gate;
 pub mod page_images;
+pub mod page_link;
 pub mod page_media;
 pub mod parse;
 pub mod pikpak;

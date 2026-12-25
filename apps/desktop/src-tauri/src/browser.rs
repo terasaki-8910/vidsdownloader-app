@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl};
+use vids_core::page_link;
 use vids_core::page_media::{
     ManifestCache, MediaCandidate, ReducedMedia, add_candidate, reduce_remote_cached,
 };
@@ -725,9 +726,20 @@ impl BrowserManager {
         capture_responses: bool,
     ) -> Result<CheckPage, String> {
         let (sender, loaded) = tokio::sync::mpsc::unbounded_channel();
+        let (download_sender, downloads) = tokio::sync::mpsc::unbounded_channel();
         let webview = self.build_helper_view(app, profile, move |builder| {
             builder
                 .on_new_window(|_url, _features| NewWindowResponse::Deny)
+                // Nobody sees this page, so it saves nothing. A link that leads straight to
+                // a video file ends here: the file's address is where it led.
+                .on_download(move |_webview, event| {
+                    if let DownloadEvent::Requested { url, destination } = event
+                        && page_link::is_media_file(&destination.to_string_lossy())
+                    {
+                        let _ = download_sender.send(url);
+                    }
+                    false
+                })
                 .on_page_load(move |_webview, payload| {
                     if payload.event() == PageLoadEvent::Finished
                         && payload.url().as_str() != "about:blank"
@@ -744,6 +756,8 @@ impl BrowserManager {
         let page = CheckPage {
             webview,
             loaded,
+            downloads,
+            file: None,
             responses,
         };
         mute(&page.webview);
@@ -1218,6 +1232,9 @@ fn played_media(media: ReducedMedia) -> PlayedMedia {
 pub struct CheckPage {
     webview: Webview,
     loaded: tokio::sync::mpsc::UnboundedReceiver<()>,
+    downloads: tokio::sync::mpsc::UnboundedReceiver<Url>,
+    /// The video file the page led to, once it has.
+    file: Option<Url>,
     responses: Option<tokio::sync::mpsc::UnboundedReceiver<ResourceResponse>>,
 }
 
@@ -1240,8 +1257,21 @@ impl CheckPage {
         execute_in(&self.webview, script).await
     }
 
+    /// Whether a load has finished since the last call.
     pub fn is_loaded(&mut self) -> bool {
         self.loaded.try_recv().is_ok()
+    }
+
+    /// Where the page is now, or the video file it led to. `None` until it is on an http(s)
+    /// page.
+    pub fn whereabouts(&mut self) -> Option<Url> {
+        if let Ok(file) = self.downloads.try_recv() {
+            self.file = Some(file);
+        }
+        self.file
+            .clone()
+            .or_else(|| self.webview.url().ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
     }
 
     pub fn take_responses(

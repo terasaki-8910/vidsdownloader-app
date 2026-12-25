@@ -534,6 +534,7 @@ mod tests {
                     title: Some("Child".to_owned()),
                 }],
                 list_total: Some(4),
+                noticed_on: None,
                 already_saved: Some(AlreadySaved {
                     saved_at: Some(1_700_000_000),
                     file_missing: true,

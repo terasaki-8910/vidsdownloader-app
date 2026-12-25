@@ -24,6 +24,7 @@ use crate::firefox::{self, ProfilesIni};
 use crate::gallery_dl::{self, GalleryPost};
 use crate::naming::{self, NameTemplate, NamingContext, NamingError, TargetOs, VideoInfo};
 use crate::page_images::{self, ImageError, ImageFetcher, PageImage, PageImages};
+use crate::page_link;
 use crate::parse::{ExpectedStream, ProgressAggregator};
 use crate::pikpak::PikPakItem;
 use crate::queue::{
@@ -36,6 +37,8 @@ use crate::store::{NewLibraryItem, Store, StoreError};
 use crate::types::{ErrorCategory, JobState, OutputLine, ParsedLine};
 
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// yt-dlp's extractors for pages of sites it does not know.
+const PAGE_EXTRACTORS: &[&str] = &["Generic", "HTML5MediaEmbed"];
 /// A list probe that runs longer than this is ended, so a hung yt-dlp cannot hold up the
 /// checks waiting behind it.
 pub const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -282,6 +285,9 @@ impl YtDlpExecutor {
         }
         if let Some(page_media) = &options.page_media {
             apply_page_media_facts(&mut probe.json, page_media);
+        }
+        let shared_id = make_id_unique(&mut probe.json, options.page_media.as_ref());
+        if options.page_media.is_some() || shared_id.is_some() {
             probe.raw_json = serde_json::to_string(&probe.json)
                 .map_err(|error| failure(format!("could not save page media metadata: {error}")))?;
         }
@@ -317,6 +323,7 @@ impl YtDlpExecutor {
                 .already_saved(
                     library_site.as_deref(),
                     info.id.as_deref(),
+                    shared_id.as_ref(),
                     &options.dest_dir,
                 )
                 .await?
@@ -327,12 +334,15 @@ impl YtDlpExecutor {
             // Saving again must not be undone by the filter's "skip already downloaded".
             let is_downloaded = !options.force_save
                 && match (library_site.as_deref(), info.id.as_deref()) {
-                    (Some(site), Some(video_id)) => self
-                        .store
-                        .lock()
-                        .map_err(|_| failure("library store lock is poisoned"))?
-                        .has_saved_record(site, video_id)
-                        .map_err(|error| failure(format!("could not query library: {error}")))?,
+                    (Some(site), Some(video_id)) => {
+                        let store = self
+                            .store
+                            .lock()
+                            .map_err(|_| failure("library store lock is poisoned"))?;
+                        recorded_save(&store, site, video_id, shared_id.as_ref())
+                            .map_err(|error| failure(format!("could not query library: {error}")))?
+                            .is_some()
+                    }
                     _ => false,
                 };
             if let Decision::Skip(reasons) =
@@ -518,11 +528,13 @@ impl YtDlpExecutor {
     /// (kept even when its file has moved), else the saved history's entry for them (kept
     /// after the library record was removed), else a file under `dest_dir` whose name
     /// carries `[id]`. A library record and a history entry are treated alike: when the
-    /// file they name is gone, the video may still sit elsewhere in the folder.
+    /// file they name is gone, the video may still sit elsewhere in the folder. `shared`
+    /// also finds what versions before 0.1.30 recorded under the id many videos share.
     async fn already_saved(
         &self,
         site: Option<&str>,
         id: Option<&str>,
+        shared: Option<&SharedId>,
         dest_dir: &Path,
     ) -> Result<Option<AlreadySaved>, JobFailure> {
         let Some(id) = id else {
@@ -535,14 +547,8 @@ impl YtDlpExecutor {
                     .store
                     .lock()
                     .map_err(|_| failure("library store lock is poisoned"))?;
-                let query_error = |error| failure(format!("could not query library: {error}"));
-                match store.latest_library_item(site, id).map_err(query_error)? {
-                    Some(row) => Some((row.path, row.added_at)),
-                    None => store
-                        .saved_history_item(site, id)
-                        .map_err(query_error)?
-                        .map(|entry| (entry.path, entry.saved_at)),
-                }
+                recorded_save(&store, site, id, shared)
+                    .map_err(|error| failure(format!("could not query library: {error}")))?
             }
             None => None,
         };
@@ -872,6 +878,7 @@ impl YtDlpExecutor {
                 .already_saved(
                     post.category.as_deref(),
                     post.info.id.as_deref(),
+                    None,
                     &options.dest_dir,
                 )
                 .await?
@@ -1151,7 +1158,7 @@ impl YtDlpExecutor {
         });
         if !options.force_save
             && let Some(saved) = self
-                .already_saved(Some(&site), info.id.as_deref(), &options.dest_dir)
+                .already_saved(Some(&site), info.id.as_deref(), None, &options.dest_dir)
                 .await?
         {
             return Ok(already_saved_outcome(saved));
@@ -1487,13 +1494,15 @@ fn list_outcome(url: &str, playlist: &Value) -> Result<JobOutcome, JobFailure> {
         return Err(no_video("the list did not contain any video entries"));
     }
     let list_total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    let list_page = string_field(playlist, "webpage_url");
     let entries = entries
         .iter()
         .take(300)
         .enumerate()
         .map(|(offset, entry)| {
             let position = u32::try_from(offset + 1).expect("the list cap fits u32");
-            let (url, playlist_item) = list_entry_target(url, entry, position);
+            let (url, playlist_item) =
+                list_entry_target(url, list_page.as_deref(), entry, position);
             ListEntry {
                 url,
                 playlist_item,
@@ -1508,17 +1517,33 @@ fn list_outcome(url: &str, playlist: &Value) -> Result<JobOutcome, JobFailure> {
         entries,
         list_total: Some(list_total),
         already_saved: None,
+        noticed_on: noticed_on(url, playlist),
     })
+}
+
+/// The page a list was merely noticed on, `None` for a list its site offers as one.
+fn noticed_on(url: &str, playlist: &Value) -> Option<String> {
+    (string_field(playlist, "extractor_key").as_deref() == Some("Generic"))
+        .then(|| string_field(playlist, "webpage_url").unwrap_or_else(|| url.to_owned()))
 }
 
 /// Where one entry of a flat list is downloaded from: its own http(s) `webpage_url` or
 /// `url` when it has one other than the list's, else the list URL with the entry's
-/// 1-based `playlist_index` (else `position`, its place in the list).
-fn list_entry_target(list_url: &str, entry: &Value, position: u32) -> (String, Option<u32>) {
+/// 1-based `playlist_index` (else `position`, its place in the list). `list_page` is where
+/// the list URL led: an entry that names that page as its own is no page of its own either,
+/// and as a job it would only make the same list again.
+fn list_entry_target(
+    list_url: &str,
+    list_page: Option<&str>,
+    entry: &Value,
+    position: u32,
+) -> (String, Option<u32>) {
     let child_url = ["webpage_url", "url"]
         .into_iter()
         .filter_map(|key| string_field(entry, key))
-        .find(|candidate| is_http_url(candidate) && candidate != list_url);
+        .find(|candidate| {
+            is_http_url(candidate) && candidate != list_url && Some(candidate.as_str()) != list_page
+        });
     match child_url {
         Some(child_url) => (child_url, None),
         None => (
@@ -1537,12 +1562,14 @@ pub fn list_items(list_url: &str, playlist: &Value) -> Vec<SourceItem> {
     let Some(entries) = playlist.get("entries").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let list_page = string_field(playlist, "webpage_url");
     entries
         .iter()
         .enumerate()
         .filter_map(|(offset, entry)| {
             let position = u32::try_from(offset + 1).unwrap_or(u32::MAX);
-            let (url, playlist_item) = list_entry_target(list_url, entry, position);
+            let (url, playlist_item) =
+                list_entry_target(list_url, list_page.as_deref(), entry, position);
             let own_url = playlist_item.is_none().then_some(url.as_str());
             let key = list_item_key(entry, own_url)?;
             Some(SourceItem {
@@ -1831,6 +1858,72 @@ fn video_info(value: &Value) -> VideoInfo {
         live_status: string_field(value, "live_status"),
         vcodec: string_field(value, "vcodec"),
     }
+}
+
+/// The id yt-dlp gave a video it has no site of its own for: the last part of an address
+/// ("index", "hogehoge&"), which other videos have too, and the page that tells them apart.
+struct SharedId {
+    id: String,
+    page: String,
+}
+
+/// Makes the id of a video found on a page yt-dlp has no extractor for (or by the page
+/// search) unique by adding the page's mark to it, so that two such videos neither count
+/// as the same saved one nor get the same file name. Returns the id it had; `None` when the
+/// site's own ids are used.
+fn make_id_unique(value: &mut Value, media: Option<&PageMedia>) -> Option<SharedId> {
+    let from_a_page = media.is_some()
+        || string_field(value, "extractor_key")
+            .is_some_and(|key| PAGE_EXTRACTORS.contains(&key.as_str()));
+    if !from_a_page {
+        return None;
+    }
+    let id = string_field(value, "id")?;
+    let page = match media {
+        Some(media) => media.referer.clone(),
+        None => string_field(value, "webpage_url")?,
+    };
+    // A signed file's id carries its query, which is another one on every visit.
+    let stem = match id.split('?').next() {
+        Some(stem) if !stem.is_empty() => stem,
+        _ => id.as_str(),
+    };
+    let unique = format!("{stem}-{}", page_link::page_mark(&page));
+    value
+        .as_object_mut()?
+        .insert("id".to_owned(), Value::String(unique));
+    Some(SharedId { id, page })
+}
+
+/// Where and when the app remembers saving this video, if it does: the library's newest
+/// record, else the history's entry, else a record under the id it shares with other
+/// videos, if that one is of the same page.
+fn recorded_save(
+    store: &Store,
+    site: &str,
+    id: &str,
+    shared: Option<&SharedId>,
+) -> Result<Option<(String, i64)>, StoreError> {
+    if let Some(row) = store.latest_library_item(site, id)? {
+        return Ok(Some((row.path, row.added_at)));
+    }
+    if let Some(entry) = store.saved_history_item(site, id)? {
+        return Ok(Some((entry.path, entry.saved_at)));
+    }
+    let Some(shared) = shared else {
+        return Ok(None);
+    };
+    let page = page_link::page_address(&shared.page);
+    Ok(store
+        .saves_sharing_id(site, &shared.id)?
+        .into_iter()
+        .find(|entry| {
+            entry
+                .url
+                .as_deref()
+                .is_some_and(|url| page_link::page_address(url) == page)
+        })
+        .map(|entry| (entry.path, entry.saved_at)))
 }
 
 fn page_headers(page_media: Option<&PageMedia>) -> Option<PageHeaders> {

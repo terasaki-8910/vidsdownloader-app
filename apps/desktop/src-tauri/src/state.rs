@@ -6,9 +6,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tauri::{AppHandle, Manager};
-use vids_core::args::{Cookies, ToolPaths};
-use vids_core::executor::{ExecutorConfig, JobOptions, YtDlpExecutor};
+use vids_core::args::{Cookies, Preset, ToolPaths};
+use vids_core::executor::{ExecutorConfig, JobOptions, PageMedia, PageMediaChoice, YtDlpExecutor};
 use vids_core::naming::TargetOs;
+use vids_core::page_link;
 use vids_core::queue::{JobContext, JobExecutor, JobFailure, JobOutcome, Queue};
 use vids_core::store::Store;
 use vids_core::tools::{Tool, ToolManager};
@@ -51,7 +52,7 @@ impl AttemptRunner for YtDlpExecutor {
 }
 
 impl JobExecutor for ShellExecutor {
-    async fn run(&self, mut job: JobContext) -> Result<JobOutcome, JobFailure> {
+    async fn run(&self, job: JobContext) -> Result<JobOutcome, JobFailure> {
         // A file of a PikPak share needs neither tools nor cookies.
         if job
             .options
@@ -94,9 +95,6 @@ impl JobExecutor for ShellExecutor {
         };
 
         let stored_options = job.options.clone();
-        // Page-image jobs too: the executor sends the account's cookies to the site's own
-        // hosts only.
-        let _temporary_cookie_file = self.apply_account_cookies(&mut job).await;
         let executor = YtDlpExecutor::new(
             ExecutorConfig {
                 tools,
@@ -106,14 +104,9 @@ impl JobExecutor for ShellExecutor {
             },
             Arc::clone(&self.store),
         );
-        let outcome = run_with_page_media(
-            &executor,
-            self.page_media.as_ref(),
-            job,
-            stored_options.clone(),
-            page_images,
-        )
-        .await?;
+        let outcome =
+            run_with_page_media(&executor, self.page_media.as_ref(), self, job, page_images)
+                .await?;
 
         if !outcome.entries.is_empty() {
             let mut options: JobOptions =
@@ -137,112 +130,268 @@ impl JobExecutor for ShellExecutor {
     }
 }
 
+/// Prepares the cookies of the selected account of the site a job's URL belongs to.
+trait JobCookies: Send + Sync {
+    fn apply<'a>(
+        &'a self,
+        job: &'a mut JobContext,
+    ) -> Pin<Box<dyn Future<Output = Option<TemporaryCookieFile>> + Send + 'a>>;
+}
+
+/// How many pages a link may lead through.
+const MAX_HOPS: usize = 5;
+
+/// Runs a job, following its link when that only leads on to another page.
+///
+/// yt-dlp goes first, at the link itself unless the link looks made to lead on. The hidden
+/// browser page is asked where the link leads, or for the page's main video, when yt-dlp
+/// does not know the page, can no longer read it, or merely noticed several videos on it. A
+/// page the link led on to is started over with yt-dlp, with that site's account.
 async fn run_with_page_media(
     executor: &dyn AttemptRunner,
     finder: &dyn page_media::PageMediaFinder,
-    mut job: JobContext,
-    stored_options: serde_json::Value,
+    cookies: &dyn JobCookies,
+    job: JobContext,
     page_images: bool,
 ) -> Result<JobOutcome, JobFailure> {
-    let mut runtime: JobOptions =
+    let options: JobOptions =
         serde_json::from_value(job.options.clone()).map_err(|error| JobFailure {
             category: ErrorCategory::Unknown,
             message: format!("could not read job options: {error}"),
         })?;
-    if !runtime.page_media_choices.is_empty() {
+    if !options.page_media_choices.is_empty() {
         return Err(page_media_choice());
     }
-    if let Some(media) = runtime.page_media.as_ref() {
-        job.url = media.url.clone();
-        return executor.run(job).await;
+    let link = job.url.clone();
+    let mut attempt = Attempt {
+        executor,
+        finder,
+        cookies,
+        job,
+        preset: options.preset,
+        prepared: None,
+    };
+    if let Some(media) = &options.page_media {
+        return attempt.run(&media.referer, Some(media)).await;
+    }
+    if page_images || !is_http_url(&link) {
+        return attempt.run(&link, None).await;
     }
 
-    let retry = RetryContext {
-        id: job.id,
-        page_url: job.url.clone(),
-        attempt: job.attempt,
-        sink: job.sink.clone(),
-        cancel: job.cancel.clone(),
-    };
-    match executor.run(job).await {
-        Ok(outcome) => return Ok(outcome),
-        Err(error)
-            if error.category != ErrorCategory::UnsupportedUrl
-                || page_images
-                || retry.cancel.is_cancelled()
-                || !is_http_url(&retry.page_url) =>
-        {
-            return Err(error);
+    let mut trail = Trail::new(&link);
+    // Whether the browser has already seen that the current page does not lead on.
+    let mut stays = false;
+    loop {
+        if !stays && page_link::leads_on(trail.page()) {
+            let found = attempt.find(&trail, page_media::PageSearch::Follow).await;
+            attempt.stop_if_canceled()?;
+            if let Ok(Some(page_media::PageMediaSearchResult::Moved(next))) = found
+                && trail.go(next)
+            {
+                continue;
+            }
+            stays = true;
         }
-        Err(_) => {}
+
+        let result = attempt.run(trail.page(), None).await;
+        if attempt.job.cancel.is_cancelled() {
+            return result;
+        }
+        let search = match &result {
+            Ok(outcome) => {
+                let Some(page) = &outcome.noticed_on else {
+                    return result;
+                };
+                // A link that led to another site stands for one video there; a page that
+                // was asked for itself keeps all it shows.
+                if !page_link::same_page(trail.page(), page) {
+                    // An HTTP redirect, which yt-dlp follows by itself.
+                    trail.go(page.clone());
+                    stays = false;
+                }
+                if page_link::leads_on(&link) || !page_link::same_site(&link, page) {
+                    page_media::PageSearch::Media {
+                        noticed: outcome
+                            .entries
+                            .iter()
+                            .map(|entry| entry.url.clone())
+                            .collect(),
+                    }
+                } else if stays {
+                    return result;
+                } else {
+                    page_media::PageSearch::Follow
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.category,
+                    ErrorCategory::UnsupportedUrl | ErrorCategory::ExtractorBroken
+                ) =>
+            {
+                page_media::PageSearch::Media {
+                    noticed: Vec::new(),
+                }
+            }
+            Err(_) => return result,
+        };
+        let found = attempt.find(&trail, search).await;
+        attempt.stop_if_canceled()?;
+        let unknown_page = result
+            .as_ref()
+            .is_err_and(|error| error.category == ErrorCategory::UnsupportedUrl);
+        let (media, choices) = match found {
+            Ok(Some(page_media::PageMediaSearchResult::Moved(next))) if trail.go(next.clone()) => {
+                stays = false;
+                continue;
+            }
+            Ok(Some(page_media::PageMediaSearchResult::One(media))) => (media, Vec::new()),
+            Ok(Some(page_media::PageMediaSearchResult::Ask { media, choices })) => (media, choices),
+            // Otherwise what yt-dlp said stands, except that it does not know the page.
+            Ok(Some(page_media::PageMediaSearchResult::Gate)) if unknown_page => {
+                return Err(page_gate());
+            }
+            Err(error) if unknown_page => return Err(error),
+            _ if unknown_page => return Err(page_media_not_found()),
+            _ => return result,
+        };
+        attempt.remember(&media, &choices)?;
+        if !choices.is_empty() {
+            return Err(page_media_choice());
+        }
+        return attempt.run(&media.referer, Some(&media)).await;
     }
-
-    retry.sink.set_phase(Some(JobPhase::PageSearch));
-    let found = finder
-        .find(page_media::PageMediaRequest {
-            url: retry.page_url.clone(),
-            preset: runtime.preset,
-            cancel: retry.cancel.clone(),
-            sink: retry.sink.clone(),
-        })
-        .await;
-    retry.sink.set_phase(None);
-    if retry.cancel.is_cancelled() {
-        return Err(JobFailure {
-            category: ErrorCategory::Unknown,
-            message: "canceled".to_owned(),
-        });
-    }
-    let found = found?.ok_or_else(page_media_not_found)?;
-    let (media, choices) = match found {
-        page_media::PageMediaSearchResult::One(media) => (media, Vec::new()),
-        page_media::PageMediaSearchResult::Ask { media, choices } => (media, choices),
-        page_media::PageMediaSearchResult::Gate => return Err(page_gate()),
-    };
-    runtime.page_media = Some(media.clone());
-    runtime.page_media_choices = choices.clone();
-
-    let mut persisted: JobOptions =
-        serde_json::from_value(stored_options).map_err(|error| JobFailure {
-            category: ErrorCategory::Unknown,
-            message: format!("could not read stored job options: {error}"),
-        })?;
-    persisted.page_media = Some(media.clone());
-    persisted.page_media_choices = choices;
-    persisted.cookies = Cookies::None;
-    persisted.cookie_domains.clear();
-    let persisted = serde_json::to_value(persisted).map_err(|error| JobFailure {
-        category: ErrorCategory::Unknown,
-        message: format!("could not store page media: {error}"),
-    })?;
-    retry.sink.set_options(persisted);
-
-    if !runtime.page_media_choices.is_empty() {
-        return Err(page_media_choice());
-    }
-
-    let options = serde_json::to_value(runtime).map_err(|error| JobFailure {
-        category: ErrorCategory::Unknown,
-        message: format!("could not prepare page media: {error}"),
-    })?;
-    executor
-        .run(JobContext {
-            id: retry.id,
-            url: media.url,
-            options,
-            attempt: retry.attempt,
-            sink: retry.sink,
-            cancel: retry.cancel,
-        })
-        .await
 }
 
-struct RetryContext {
-    id: vids_core::queue::JobId,
-    page_url: String,
-    attempt: u32,
-    sink: vids_core::queue::JobSink,
-    cancel: vids_core::queue::CancelToken,
+/// The pages a link has led through; the last one is where the job is now.
+struct Trail {
+    pages: Vec<String>,
+    /// A page that moved within its own site once may do so on every visit (pages rewrite
+    /// their own address), so later such moves are not followed.
+    stay_on_site: bool,
+}
+
+impl Trail {
+    fn new(link: &str) -> Self {
+        Self {
+            pages: vec![link.to_owned()],
+            stay_on_site: false,
+        }
+    }
+
+    fn page(&self) -> &str {
+        self.pages.last().expect("a trail starts with the link")
+    }
+
+    /// Goes on to `next`, unless the link has led in a circle or through too many pages.
+    fn go(&mut self, next: String) -> bool {
+        if self.pages.len() > MAX_HOPS || self.pages.contains(&next) {
+            return false;
+        }
+        self.stay_on_site |= page_link::same_site(self.page(), &next);
+        self.pages.push(next);
+        true
+    }
+}
+
+/// One attempt of a job, which may run yt-dlp on several pages.
+struct Attempt<'a> {
+    executor: &'a dyn AttemptRunner,
+    finder: &'a dyn page_media::PageMediaFinder,
+    cookies: &'a dyn JobCookies,
+    /// As the queue started it: its options carry no cookies yet.
+    job: JobContext,
+    preset: Preset,
+    /// The options with the cookies for a page, kept while the page stays the same. The
+    /// cookie file is deleted with it.
+    prepared: Option<(String, serde_json::Value, Option<TemporaryCookieFile>)>,
+}
+
+impl Attempt<'_> {
+    fn context(&self, url: &str, options: serde_json::Value) -> JobContext {
+        JobContext {
+            id: self.job.id,
+            url: url.to_owned(),
+            options,
+            attempt: self.job.attempt,
+            sink: self.job.sink.clone(),
+            cancel: self.job.cancel.clone(),
+        }
+    }
+
+    /// Runs yt-dlp on `page`, or on `media` found on it, with the cookies of the page's site.
+    async fn run(
+        &mut self,
+        page: &str,
+        media: Option<&PageMedia>,
+    ) -> Result<JobOutcome, JobFailure> {
+        if self.prepared.as_ref().is_none_or(|(of, _, _)| of != page) {
+            // First, because the next page's cookie file has the same name.
+            self.prepared = None;
+            let mut job = self.context(page, self.job.options.clone());
+            let file = self.cookies.apply(&mut job).await;
+            self.prepared = Some((page.to_owned(), job.options, file));
+        }
+        let (_, options, _) = self.prepared.as_ref().expect("prepared above");
+        let mut options = options.clone();
+        if let Some(media) = media {
+            options["page_media"] = serde_json::to_value(media).map_err(|error| JobFailure {
+                category: ErrorCategory::Unknown,
+                message: format!("could not prepare page media: {error}"),
+            })?;
+        }
+        let url = media.map_or(page, |media| &media.url);
+        self.executor.run(self.context(url, options)).await
+    }
+
+    async fn find(
+        &self,
+        trail: &Trail,
+        search: page_media::PageSearch,
+    ) -> Result<Option<page_media::PageMediaSearchResult>, JobFailure> {
+        self.job.sink.set_phase(Some(JobPhase::PageSearch));
+        let found = self
+            .finder
+            .find(page_media::PageMediaRequest {
+                url: trail.page().to_owned(),
+                search,
+                stay_on_site: trail.stay_on_site,
+                preset: self.preset,
+                cancel: self.job.cancel.clone(),
+                sink: self.job.sink.clone(),
+            })
+            .await;
+        self.job.sink.set_phase(None);
+        found
+    }
+
+    /// Stores the found media with the job, so that a retry goes straight to it.
+    fn remember(&self, media: &PageMedia, choices: &[PageMediaChoice]) -> Result<(), JobFailure> {
+        let failed = |error: serde_json::Error| JobFailure {
+            category: ErrorCategory::Unknown,
+            message: format!("could not store page media: {error}"),
+        };
+        let mut options: JobOptions =
+            serde_json::from_value(self.job.options.clone()).map_err(failed)?;
+        options.page_media = Some(media.clone());
+        options.page_media_choices = choices.to_vec();
+        options.cookies = Cookies::None;
+        options.cookie_domains.clear();
+        self.job
+            .sink
+            .set_options(serde_json::to_value(options).map_err(failed)?);
+        Ok(())
+    }
+
+    fn stop_if_canceled(&self) -> Result<(), JobFailure> {
+        if self.job.cancel.is_cancelled() {
+            return Err(JobFailure {
+                category: ErrorCategory::Unknown,
+                message: "canceled".to_owned(),
+            });
+        }
+        Ok(())
+    }
 }
 
 fn is_http_url(value: &str) -> bool {
@@ -270,9 +419,12 @@ fn page_media_choice() -> JobFailure {
     }
 }
 
-impl ShellExecutor {
-    async fn apply_account_cookies(&self, job: &mut JobContext) -> Option<TemporaryCookieFile> {
-        prepare_account_cookies(
+impl JobCookies for ShellExecutor {
+    fn apply<'a>(
+        &'a self,
+        job: &'a mut JobContext,
+    ) -> Pin<Box<dyn Future<Output = Option<TemporaryCookieFile>> + Send + 'a>> {
+        Box::pin(prepare_account_cookies(
             &self.store,
             &self.work_dir,
             job.id.0,
@@ -280,8 +432,7 @@ impl ShellExecutor {
             &job.url,
             &mut job.options,
             |account_id, domains| in_app_cookie_text(&self.browser, &self.app, account_id, domains),
-        )
-        .await
+        ))
     }
 }
 
@@ -620,16 +771,265 @@ mod tests {
 
     impl JobExecutor for WrapperFake {
         async fn run(&self, job: JobContext) -> Result<JobOutcome, JobFailure> {
-            let stored = job.options.clone();
             run_with_page_media(
                 self.attempt.as_ref(),
                 self.finder.as_ref(),
+                &NoCookies,
                 job,
-                stored,
                 false,
             )
             .await
         }
+    }
+
+    struct NoCookies;
+
+    impl JobCookies for NoCookies {
+        fn apply<'a>(
+            &'a self,
+            _job: &'a mut JobContext,
+        ) -> Pin<Box<dyn Future<Output = Option<TemporaryCookieFile>> + Send + 'a>> {
+            Box::pin(async { None })
+        }
+    }
+
+    const LINK: &str = "https://www.hogehoge.example/?l=1/hogehoge&";
+    const PLAIN: &str = "https://www.hogehoge.example/video/1";
+    const WATCH: &str = "https://piyopiyo.example/watch/1";
+
+    /// Answers yt-dlp runs, page searches and cookie requests in the order given, and
+    /// notes what was asked of each.
+    #[derive(Clone, Default)]
+    struct Script {
+        runs: Arc<Mutex<VecDeque<Result<JobOutcome, JobFailure>>>>,
+        finds: Arc<Mutex<VecDeque<Option<page_media::PageMediaSearchResult>>>>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Script {
+        fn note(&self, line: String) {
+            lock_recover(&self.log).push(line);
+        }
+    }
+
+    impl AttemptRunner for Script {
+        fn run(
+            &self,
+            job: JobContext,
+        ) -> Pin<Box<dyn Future<Output = Result<JobOutcome, JobFailure>> + Send + '_>> {
+            let cookies = read_options(&job.options).cookie_domains.join(",");
+            self.note(format!("run {} as {cookies}", job.url));
+            let result = lock_recover(&self.runs).pop_front().expect("another run");
+            Box::pin(async move { result })
+        }
+    }
+
+    impl page_media::PageMediaFinder for Script {
+        fn find(
+            &self,
+            request: page_media::PageMediaRequest,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Option<page_media::PageMediaSearchResult>, JobFailure>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let what = match request.search {
+                page_media::PageSearch::Follow => "follow".to_owned(),
+                page_media::PageSearch::Media { noticed } => format!("search+{}", noticed.len()),
+            };
+            self.note(format!("{what} {}", request.url));
+            let result = lock_recover(&self.finds).pop_front().expect("another find");
+            Box::pin(async move { Ok(result) })
+        }
+    }
+
+    impl JobCookies for Script {
+        fn apply<'a>(
+            &'a self,
+            job: &'a mut JobContext,
+        ) -> Pin<Box<dyn Future<Output = Option<TemporaryCookieFile>> + Send + 'a>> {
+            let site = tauri::Url::parse(&job.url).unwrap();
+            let mut options = read_options(&job.options);
+            assert!(options.cookie_domains.is_empty(), "no other site's cookies");
+            options.cookie_domains = vec![site.host_str().unwrap().to_owned()];
+            job.options = serde_json::to_value(options).unwrap();
+            Box::pin(async { None })
+        }
+    }
+
+    impl JobExecutor for Script {
+        async fn run(&self, job: JobContext) -> Result<JobOutcome, JobFailure> {
+            run_with_page_media(self, self, self, job, false).await
+        }
+    }
+
+    /// Runs one link through the script; returns the result and what was asked, in order.
+    async fn follow_script(
+        link: &str,
+        runs: Vec<Result<JobOutcome, JobFailure>>,
+        finds: Vec<Option<page_media::PageMediaSearchResult>>,
+    ) -> (Result<JobOutcome, JobFailure>, Vec<String>) {
+        let script = Script::default();
+        lock_recover(&script.runs).extend(runs);
+        lock_recover(&script.finds).extend(finds);
+        let queue = Queue::new(script.clone(), 1);
+        let mut events = queue.subscribe();
+        let id = queue.enqueue(link, video_options());
+        let (_, result) = finished(&mut events, id).await;
+        let log = lock_recover(&script.log).clone();
+        (result.unwrap(), log)
+    }
+
+    fn moved(to: &str) -> Option<page_media::PageMediaSearchResult> {
+        Some(page_media::PageMediaSearchResult::Moved(to.to_owned()))
+    }
+
+    fn main_video() -> Option<page_media::PageMediaSearchResult> {
+        Some(page_media::PageMediaSearchResult::One(PageMedia {
+            url: "https://cdn.example/index.m3u8".to_owned(),
+            referer: WATCH.to_owned(),
+            title: None,
+            uploader: None,
+            published_at: None,
+        }))
+    }
+
+    fn saved() -> JobOutcome {
+        JobOutcome {
+            output_path: Some("movie.mp4".to_owned()),
+            ..JobOutcome::default()
+        }
+    }
+
+    fn noticed_on(page: &str) -> JobOutcome {
+        JobOutcome {
+            entries: (1..=6)
+                .map(|index| vids_core::queue::ListEntry {
+                    url: format!("https://piyopiyo.example/preview/{index}.mp4"),
+                    playlist_item: None,
+                    title: None,
+                })
+                .collect(),
+            noticed_on: Some(page.to_owned()),
+            ..JobOutcome::default()
+        }
+    }
+
+    fn broken() -> JobFailure {
+        JobFailure {
+            category: ErrorCategory::ExtractorBroken,
+            message: "Unable to extract title".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_that_leads_on_becomes_the_main_video_of_the_page_it_leads_to() {
+        let (result, log) = follow_script(
+            LINK,
+            vec![Ok(noticed_on(WATCH)), Ok(saved())],
+            vec![moved(WATCH), main_video()],
+        )
+        .await;
+        assert_eq!(result.unwrap(), saved());
+        assert_eq!(
+            log,
+            [
+                format!("follow {LINK}"),
+                format!("run {WATCH} as piyopiyo.example"),
+                format!("search+6 {WATCH}"),
+                "run https://cdn.example/index.m3u8 as piyopiyo.example".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_unreadable_page_that_leads_on_is_started_over_there() {
+        for failure in [unsupported(), broken()] {
+            let (result, log) =
+                follow_script(PLAIN, vec![Err(failure), Ok(saved())], vec![moved(WATCH)]).await;
+            assert_eq!(result.unwrap(), saved());
+            assert_eq!(
+                log,
+                [
+                    format!("run {PLAIN} as www.hogehoge.example"),
+                    format!("search+0 {PLAIN}"),
+                    format!("run {WATCH} as piyopiyo.example"),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_yt_dlp_noticed_after_a_redirect_is_searched_for_its_main_video() {
+        let (result, log) = follow_script(
+            PLAIN,
+            vec![Ok(noticed_on(WATCH)), Ok(saved())],
+            vec![main_video()],
+        )
+        .await;
+        assert_eq!(result.unwrap(), saved());
+        assert_eq!(log[1], format!("search+6 {WATCH}"));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_stays_where_it_is_keeps_all_its_videos() {
+        let (result, log) = follow_script(PLAIN, vec![Ok(noticed_on(PLAIN))], vec![None]).await;
+        assert_eq!(result.unwrap(), noticed_on(PLAIN));
+        assert_eq!(log[1], format!("follow {PLAIN}"), "it was only watched");
+    }
+
+    #[tokio::test]
+    async fn a_destination_without_a_main_video_is_split_as_before() {
+        let (result, _) = follow_script(PLAIN, vec![Ok(noticed_on(WATCH))], vec![None]).await;
+        assert_eq!(result.unwrap(), noticed_on(WATCH));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_page_without_a_video_keeps_yt_dlps_message() {
+        for found in [None, Some(page_media::PageMediaSearchResult::Gate)] {
+            let (result, _) = follow_script(PLAIN, vec![Err(broken())], vec![found]).await;
+            assert_eq!(result.unwrap_err(), broken());
+        }
+    }
+
+    #[tokio::test]
+    async fn links_that_lead_in_a_circle_or_on_and_on_come_to_an_end() {
+        let (result, _) = follow_script(
+            PLAIN,
+            vec![Err(unsupported()), Err(unsupported())],
+            vec![moved(WATCH), moved(PLAIN)],
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().category,
+            ErrorCategory::PageMediaNotFound
+        );
+
+        let next = |index: usize| format!("https://hop{index}.example/x");
+        let (result, log) = follow_script(
+            PLAIN,
+            (0..=MAX_HOPS).map(|_| Err(unsupported())).collect(),
+            (0..=MAX_HOPS).map(|index| moved(&next(index))).collect(),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().category,
+            ErrorCategory::PageMediaNotFound
+        );
+        assert_eq!(log.len(), 2 * (MAX_HOPS + 1));
+    }
+
+    #[tokio::test]
+    async fn other_failures_open_no_page() {
+        let network = JobFailure {
+            category: ErrorCategory::Network,
+            message: "no route".to_owned(),
+        };
+        let (result, log) = follow_script(PLAIN, vec![Err(network.clone())], vec![]).await;
+        assert_eq!(result.unwrap_err(), network);
+        assert_eq!(log.len(), 1);
     }
 
     fn unsupported() -> JobFailure {

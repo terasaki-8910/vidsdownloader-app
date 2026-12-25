@@ -63,6 +63,10 @@ pub struct JobOutcome {
     /// Where the video was already saved, when that is why `skipped` is set.
     #[serde(default)]
     pub already_saved: Option<AlreadySaved>,
+    /// Set for a list that no site offers as one: the page (after HTTP redirects) in which
+    /// yt-dlp merely noticed several videos. Only for whoever ran the attempt.
+    #[serde(skip)]
+    pub noticed_on: Option<String>,
 }
 
 /// Where a video that a job was about to download is already saved.

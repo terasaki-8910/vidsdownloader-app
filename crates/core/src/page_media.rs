@@ -113,11 +113,12 @@ pub struct ManifestCache {
 }
 
 /// Adds one valid, unique candidate, merging response metadata into an earlier URL and
-/// retaining at most [`MAX_CANDIDATES`].
+/// retaining at most [`MAX_CANDIDATES`]. A manifest that finds no room takes the place of
+/// the newest plain file: a page's many previews must not keep its main video out.
 pub fn add_candidate(candidates: &mut Vec<MediaCandidate>, mut candidate: MediaCandidate) {
-    if candidate_kind(&candidate).is_none() {
+    let Some(kind) = candidate_kind(&candidate) else {
         return;
-    }
+    };
     if let Some(existing) = candidates.iter_mut().find(|item| item.url == candidate.url) {
         if existing.content_type.is_none() {
             existing.content_type = candidate.content_type.take();
@@ -128,6 +129,12 @@ pub fn add_candidate(candidates: &mut Vec<MediaCandidate>, mut candidate: MediaC
         }
     } else if candidates.len() < MAX_CANDIDATES {
         candidates.push(candidate);
+    } else if kind != CandidateKind::File
+        && let Some(file) = candidates
+            .iter()
+            .rposition(|item| candidate_kind(item) == Some(CandidateKind::File))
+    {
+        candidates[file] = candidate;
     }
 }
 
@@ -800,6 +807,26 @@ mod tests {
             content_type: content_type.map(str::to_owned),
             content_length: length,
         }
+    }
+
+    #[test]
+    fn a_manifest_finds_room_among_many_previews() {
+        let mut found = Vec::new();
+        for index in 0..MAX_CANDIDATES + 5 {
+            add_candidate(
+                &mut found,
+                candidate(&format!("https://cdn.test/{index}.mp4"), None, None),
+            );
+        }
+        add_candidate(
+            &mut found,
+            candidate("https://cdn.test/main.m3u8", None, None),
+        );
+        assert_eq!(found.len(), MAX_CANDIDATES);
+        assert_eq!(
+            choose_candidate(&found, &HashMap::new()).as_deref(),
+            Some("https://cdn.test/main.m3u8")
+        );
     }
 
     #[test]

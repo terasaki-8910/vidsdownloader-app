@@ -56,6 +56,31 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Every remembered save under this site and video id, newest first: the library's
+    /// records and the history's entry. For ids that several videos share.
+    pub fn saves_sharing_id(
+        &self,
+        site: &str,
+        video_id: &str,
+    ) -> Result<Vec<SavedHistoryItem>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT url, path, added_at AS saved_at FROM library_items \
+             WHERE site = ?1 AND video_id = ?2 \
+             UNION ALL \
+             SELECT url, path, saved_at FROM saved_history \
+             WHERE site = ?1 AND video_id = ?2 \
+             ORDER BY saved_at DESC",
+        )?;
+        let rows = statement.query_map(params![site, video_id], |row| {
+            Ok(SavedHistoryItem {
+                url: row.get(0)?,
+                path: row.get(1)?,
+                saved_at: row.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(StoreError::from)
+    }
+
     /// Whether the app remembers saving this site and video id: a library record (marked
     /// missing or not) or a saved history entry exists.
     pub fn has_saved_record(&self, site: &str, video_id: &str) -> Result<bool, StoreError> {
