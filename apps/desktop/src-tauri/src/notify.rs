@@ -296,6 +296,7 @@ fn error_reason(category: ErrorCategory, language: Language) -> &'static str {
                 "PikPakのダウンロード上限に達しました（1日の上限は日本時間の午前1時ごろに戻ります）"
             }
             ErrorCategory::DiskFull => "保存先の空き容量が足りません",
+            ErrorCategory::DestinationMissing => "保存先のフォルダが見つかりません",
             ErrorCategory::Unknown => "不明なエラーが発生しました",
         },
         Language::En => match category {
@@ -319,6 +320,7 @@ fn error_reason(category: ErrorCategory, language: Language) -> &'static str {
                 "Your PikPak account's download limit is reached (the daily limit resets around 0:00 Singapore time)"
             }
             ErrorCategory::DiskFull => "Not enough free space in the destination",
+            ErrorCategory::DestinationMissing => "The destination folder was not found",
             ErrorCategory::Unknown => "An unknown error occurred",
         },
     }
@@ -1126,6 +1128,7 @@ mod tests {
             (ErrorCategory::DriveFull, "DriveFull"),
             (ErrorCategory::DailyLimit, "DailyLimit"),
             (ErrorCategory::DiskFull, "DiskFull"),
+            (ErrorCategory::DestinationMissing, "DestinationMissing"),
             (ErrorCategory::Unknown, "Unknown"),
         ] {
             let ja_line = format!("{name}: \"{}\",", error_reason(category, Language::Ja));

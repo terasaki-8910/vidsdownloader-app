@@ -80,6 +80,8 @@ export interface Translations {
     folderLabel: string;
     folderMenuHeading: string;
     folderMenuOther: string;
+    folderOfMethod: (folder: string) => string;
+    folderPickFailed: string;
     add: string;
   };
 
@@ -681,7 +683,6 @@ export interface Translations {
     selected: (count: number, size: string | null) => string;
     selectedHidden: (count: number) => string;
     destination: string;
-    change: string;
     /** The row above the files: `selectAll` for one group, `selectAllFolders` for several. */
     selectAll: string;
     selectAllFolders: string;

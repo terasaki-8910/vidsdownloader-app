@@ -362,6 +362,7 @@ impl YtDlpExecutor {
             }
         }
 
+        make_destination(&options.dest_dir)?;
         let _ = job.sink.set_state(JobState::Ready);
         let mut naming_context = NamingContext {
             tz_offset_seconds: options.tz_offset_seconds,
@@ -894,6 +895,7 @@ impl YtDlpExecutor {
             return Ok(skipped);
         }
 
+        make_destination(&options.dest_dir)?;
         let _ = job.sink.set_state(JobState::Ready);
         let mut naming_context = NamingContext {
             tz_offset_seconds: options.tz_offset_seconds,
@@ -1167,6 +1169,7 @@ impl YtDlpExecutor {
             return Ok(skipped);
         }
 
+        make_destination(&options.dest_dir)?;
         let _ = job.sink.set_state(JobState::Ready);
         let (folder, stem) = self.page_image_names(options, &site, &info, &images)?;
         fs::create_dir_all(&folder)
@@ -1831,6 +1834,20 @@ fn naming_failure(error: NamingError, destination: &Path) -> JobFailure {
         )),
         _ => failure(format!("could not fit output name: {error}")),
     }
+}
+
+/// Makes sure the folder to save in is there, before anything is downloaded for it.
+pub(crate) fn make_destination(folder: &Path) -> Result<(), JobFailure> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(folder).map_err(|error| JobFailure {
+        category: ErrorCategory::DestinationMissing,
+        message: format!(
+            "the folder to save in is not there and could not be made: {}: {error}",
+            folder.display()
+        ),
+    })
 }
 
 fn io_failure(action: &str, path: &Path, error: std::io::Error) -> JobFailure {

@@ -17,7 +17,7 @@ import {
   type ReactNode,
 } from "react";
 import { useT } from "../i18n/I18nContext";
-import { formatByteSize, shortenPath } from "../lib/format";
+import { formatByteSize } from "../lib/format";
 import {
   countKinds,
   groupByFolder,
@@ -30,6 +30,7 @@ import {
 import { errorMessage } from "../lib/url";
 import { usePikPak, type PikPakSession } from "../state/PikPakContext";
 import { useSettings } from "../state/SettingsContext";
+import { FolderMenu } from "./FolderMenu";
 import { IconButton } from "./IconButton";
 import { PikPakFiles, SelectHead, type PikPakView, type ToggleFile } from "./PikPakFiles";
 import { PikPakPreview } from "./PikPakPreview";
@@ -77,8 +78,8 @@ interface PikPakPickerProps {
 
 export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) {
   const t = useT();
-  const { account, reopen, openWhole, closeShare, enqueue } = usePikPak();
-  const { settings, pickDownloadDir } = useSettings();
+  const { account, reopen, openWhole, closeShare, chooseDestDir, enqueue } = usePikPak();
+  const { settings } = useSettings();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const passCodeRef = useRef<HTMLInputElement>(null);
@@ -323,9 +324,11 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
     other: t.pikpak.others,
     all: t.pikpak.all,
   };
-  const downloadDir = settings?.downloadDir ?? "";
-  const separator = downloadDir.includes("\\") ? "\\" : "/";
-  const destination = [downloadDir, ...(listing?.saveFolder ?? [])].join(separator);
+  const baseDir = session.destDir ?? settings?.downloadDir ?? "";
+  const separator = baseDir.includes("\\") ? "\\" : "/";
+  // The folders the share gets below the chosen one.
+  const below = (listing?.saveFolder ?? []).map((folder) => `${separator}${folder}`).join("");
+  const destination = `${baseDir.endsWith(separator) ? baseDir.slice(0, -1) : baseDir}${below}`;
 
   return (
     <dialog
@@ -334,6 +337,7 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
       aria-modal="true"
       aria-labelledby={titleId}
       className={styles.picker}
+      data-menu-bounds
       onKeyDown={handleKeyDown}
       onClose={(e) => {
         if (e.target === dialogRef.current) closeShare();
@@ -548,12 +552,10 @@ export function PikPakPicker({ session, onQueued, onLogin }: PikPakPickerProps) 
               {hidden > 0 && <span className={styles.hiddenCount}>{t.pikpak.selectedHidden(hidden)}</span>}
             </div>
             <div className={styles.destination}>
+              <FolderMenu value={session.destDir} onChange={chooseDestDir} />
               <span className={styles.path} title={destination} aria-label={`${t.pikpak.destination} ${destination}`}>
-                {shortenPath(destination)}
+                {below}
               </span>
-              <button type="button" className={styles.textButton} onClick={() => void pickDownloadDir()}>
-                {t.pikpak.change}
-              </button>
             </div>
             {queueError && (
               <p role="alert" className={styles.fieldError}>

@@ -137,7 +137,7 @@ fn initialize(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn Error>> {
             app: app.handle().clone(),
             browser: Arc::clone(&browser),
             page_media,
-            pikpak: pikpak.downloader(Arc::clone(&store)),
+            pikpak: pikpak.downloader(Arc::clone(&store), &work_dir),
         },
         settings.concurrency as usize,
         Arc::clone(&store),

@@ -20,6 +20,8 @@ export interface PikPakSession {
   opening: boolean;
   /** All of the share was asked for, although the URL points at one of its folders. */
   whole: boolean;
+  /** The folder chosen for this share's files; null for the download folder. */
+  destDir: string | null;
   /** pikpak_open itself was rejected. */
   error: string | null;
 }
@@ -31,6 +33,7 @@ export interface PikPakShare {
   passCode: string | null;
   /** All of the share, although the URL points at one of its folders. */
   whole: boolean;
+  destDir: string | null;
 }
 
 interface PikPakContextValue {
@@ -38,7 +41,9 @@ interface PikPakContextValue {
   /** null until the first pikpak_account resolves. */
   account: PikPakAccount | null;
   /** Opens the picker on a share; while one is open, the next waits for it to close. */
-  openShare: (url: string) => void;
+  openShare: (url: string, destDir?: string | null) => void;
+  /** Chooses the folder for the open share's files; null for the download folder. */
+  chooseDestDir: (path: string | null) => void;
   /** Opens the current share again: with its password, or another try. */
   reopen: (passCode?: string) => void;
   /** Reads all of the share of which only the URL's folder was read. */
@@ -171,6 +176,7 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
         files: [],
         opening: true,
         whole: share.whole,
+        destDir: share.destDir,
         error: null,
       });
       void load(share.url);
@@ -184,14 +190,21 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
   }, [start]);
 
   const openShare = useCallback(
-    (url: string) => {
-      const share = { url: url.trim(), selected: [], passCode: null, whole: false };
+    (url: string, destDir: string | null = null) => {
+      const share = { url: url.trim(), selected: [], passCode: null, whole: false, destDir };
       if (!current.current) start(share);
       else if (current.current.url !== share.url && !waiting.current.some((other) => other.url === share.url)) {
         waiting.current.push(share);
       }
     },
     [start],
+  );
+
+  const chooseDestDir = useCallback(
+    (destDir: string | null) => {
+      if (current.current) commit({ ...current.current, destDir });
+    },
+    [commit],
   );
 
   const reopen = useCallback(
@@ -223,7 +236,7 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
     (selected: string[]): PikPakShare | null => {
       const open = current.current;
       if (!open) return null;
-      const held = { url: open.url, selected, passCode: passCode.current, whole: whole.current };
+      const held = { url: open.url, selected, passCode: passCode.current, whole: whole.current, destDir: open.destDir };
       drop();
       commit(null);
       return held;
@@ -249,6 +262,7 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
       token: token.current,
       fileIds,
       tzOffsetSeconds: localTzOffsetSeconds(),
+      destDir: current.current?.destDir,
     });
   }, []);
 
@@ -257,8 +271,8 @@ export function PikPakProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<PikPakContextValue>(
-    () => ({ session, account, openShare, reopen, openWhole, closeShare, holdShare, releaseShare, enqueue, signOut }),
-    [session, account, openShare, reopen, openWhole, closeShare, holdShare, releaseShare, enqueue, signOut],
+    () => ({ session, account, openShare, chooseDestDir, reopen, openWhole, closeShare, holdShare, releaseShare, enqueue, signOut }),
+    [session, account, openShare, chooseDestDir, reopen, openWhole, closeShare, holdShare, releaseShare, enqueue, signOut],
   );
 
   return <PikPakContext.Provider value={value}>{children}</PikPakContext.Provider>;

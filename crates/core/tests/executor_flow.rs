@@ -1107,6 +1107,29 @@ async fn classified_download_error_keeps_its_category_and_message() {
     );
 }
 
+#[tokio::test]
+async fn a_folder_that_is_not_there_and_cannot_be_made_ends_the_job_before_it_downloads() {
+    let harness = Harness::new();
+    let queue = harness.queue("ok");
+    let events = queue.subscribe();
+    // Like a drive that is not connected: nothing can be made below it.
+    let file = harness.temp.path().join("not a folder");
+    fs::write(&file, b"").unwrap();
+    let mut options = harness.options(false, None);
+    options["dest_dir"] = json!(file.join("videos"));
+    let id = queue.enqueue("https://example.test/video", options);
+    let done = finished(events, id).await;
+    assert_eq!(done.state, JobState::Failed);
+    assert!(!in_progress_states(&done.events, id).contains(&JobState::Downloading));
+    let failure = done.outcome.unwrap().unwrap_err();
+    assert_eq!(failure.category, ErrorCategory::DestinationMissing);
+    assert!(
+        failure.message.contains("not a folder"),
+        "{}",
+        failure.message
+    );
+}
+
 async fn failed_download(mode: &str) -> JobFailure {
     let harness = Harness::new();
     let queue = harness.queue(mode);

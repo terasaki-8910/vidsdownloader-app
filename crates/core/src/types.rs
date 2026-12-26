@@ -96,6 +96,9 @@ pub enum ErrorCategory {
     DailyLimit,
     /// The disk the file is saved on is full.
     DiskFull,
+    /// The folder to save in is not there and cannot be made: a drive or network folder that
+    /// is not connected, say.
+    DestinationMissing,
     Unknown,
 }
 

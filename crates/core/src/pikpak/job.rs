@@ -12,7 +12,8 @@ use super::accounts::Claim;
 use super::gate::{Gate, Pass, Priority};
 use super::{DownloadLink, OwnCopies, PikPakError, PikPakItem, SITE_NAME, gcid, target};
 use crate::cookie_jar::unix_now;
-use crate::executor::{JobOptions, already_saved_outcome};
+use crate::drive;
+use crate::executor::{JobOptions, already_saved_outcome, make_destination};
 use crate::naming::TargetOs;
 use crate::queue::{
     AlreadySaved, CancelToken, JobContext, JobDetails, JobFailure, JobOutcome, JobSink,
@@ -180,6 +181,9 @@ pub struct Downloader {
     waits: [Duration; 5],
     /// See [`limit_wait`].
     limit_wait: fn(i64, u32) -> Duration,
+    /// Where files for a network drive are kept until they are complete.
+    staging: Option<PathBuf>,
+    is_remote: fn(&Path) -> bool,
 }
 
 /// Why an attempt of a job ends without the file.
@@ -242,7 +246,15 @@ impl Downloader {
             limit_wait: |now, waited| {
                 Duration::from_secs(u64::try_from(limit_wait(now, waited)).unwrap_or(0))
             },
+            staging: None,
+            is_remote: drive::is_remote,
         }
+    }
+
+    /// Keeps the unfinished files of network drives in `folder`, on this computer.
+    pub fn with_staging(mut self, folder: PathBuf) -> Self {
+        self.staging = Some(folder);
+        self
     }
 
     /// Runs one attempt of a job whose options carry a PikPak file.
@@ -474,15 +486,25 @@ impl Attempt<'_> {
         }
 
         self.report_state(JobState::PostProcessing);
-        let wanted = self.item.target.clone().unwrap_or_default();
+        let kept = self.item.target.clone().unwrap_or_default();
         let finished = Arc::clone(part);
-        let path = blocking(move || {
-            // Somebody may have put a file there while this one was downloading.
-            let path = target::free_name(&wanted);
-            finished.finish(&path).map(|()| path)
-        })
-        .await
-        .map_err(|error| disk_end("could not give the file its name", &error))?;
+        let staged = self.owner.staging.as_deref();
+        let path = if staged.is_some_and(|folder| kept.starts_with(folder)) {
+            check_destination(&self.options.dest_dir).await?;
+            let (wanted, cancel) = (self.wanted()?, self.job.cancel.clone());
+            blocking(move || target::deliver(&finished, &kept, &wanted, &cancel))
+                .await
+                .map_err(|error| disk_end("could not move the file to its folder", &error))?
+                .ok_or(End::Canceled)?
+        } else {
+            blocking(move || {
+                // Somebody may have put a file there while this one was downloading.
+                let path = target::free_name(&kept);
+                finished.finish(&path).map(|()| path)
+            })
+            .await
+            .map_err(|error| disk_end("could not give the file its name", &error))?
+        };
         self.forget_target();
         self.owner.record(self.job, &self.item, &path);
         self.remove_copy().await;
@@ -495,6 +517,22 @@ impl Attempt<'_> {
             pass = gate.enter(priority, self.job.id.0) => Ok(pass),
             () = self.job.cancel.cancelled() => Err(End::Canceled),
         }
+    }
+
+    /// Where the file is to be saved, if nothing is there yet.
+    fn wanted(&self) -> Result<PathBuf, End> {
+        target::target_path(
+            &self.options.dest_dir,
+            &self.item.folder,
+            &self.item.name,
+            self.owner.os,
+        )
+        .ok_or_else(|| {
+            End::Failed(failure(
+                ErrorCategory::Unknown,
+                "the download folder's path is too long for this file",
+            ))
+        })
     }
 
     /// Opens the partial file, choosing where the file is saved the first time.
@@ -514,21 +552,20 @@ impl Attempt<'_> {
         let path = match kept {
             Some(path) => path,
             None => {
-                let wanted = target::target_path(
-                    &self.options.dest_dir,
-                    &self.item.folder,
-                    &self.item.name,
-                    self.owner.os,
-                )
-                .ok_or_else(|| {
-                    End::Failed(failure(
-                        ErrorCategory::Unknown,
-                        "the download folder's path is too long for this file",
-                    ))
-                })?;
-                blocking(move || target::claim(&wanted))
-                    .await
-                    .map_err(|error| disk_end("could not create the file", &error))?
+                let wanted = self.wanted()?;
+                check_destination(&self.options.dest_dir).await?;
+                let (dest_dir, is_remote) = (self.options.dest_dir.clone(), self.owner.is_remote);
+                let staged = self
+                    .owner
+                    .staging
+                    .as_ref()
+                    .map(|folder| folder.join(format!("pikpak-{}", self.job.id.0)));
+                blocking(move || {
+                    let staged = staged.filter(|_| is_remote(&dest_dir));
+                    target::claim(&staged.unwrap_or(wanted))
+                })
+                .await
+                .map_err(|error| disk_end("could not create the file", &error))?
             }
         };
         self.item.target = Some(path.clone());
@@ -1096,6 +1133,14 @@ fn disk_category(error: &std::io::Error) -> ErrorCategory {
     } else {
         ErrorCategory::Unknown
     }
+}
+
+/// Fails when the folder to save in is not there and cannot be made.
+async fn check_destination(folder: &Path) -> Result<(), End> {
+    let folder = folder.to_owned();
+    blocking(move || make_destination(&folder))
+        .await
+        .map_err(End::Failed)
 }
 
 fn disk_end(what: &str, error: &std::io::Error) -> End {

@@ -1,9 +1,12 @@
-/* The folder menu under the 保存先 control in the URL bar. */
+/* The folder menu of the 保存先 control. */
 .wrap {
-  position: relative;
   flex: 0 1 auto;
   min-width: 0;
   max-width: 260px;
+}
+
+.wrap[data-wide] {
+  max-width: none;
 }
 
 /* UrlBar's .folderButton already sets its own max-width; the wrapper owns it here. */
@@ -12,17 +15,35 @@
   max-width: none;
 }
 
+.wrap[data-wide] .current {
+  flex: 1;
+  text-align: left;
+}
+
+/* Another folder than usual must be noticed before anything is added. */
+.current[data-chosen] {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.error {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+/* In the top layer; its place and width are set when it opens. */
 .popover {
-  position: absolute;
+  position: fixed;
   z-index: 30;
-  top: calc(100% + 6px);
-  right: 0;
-  width: 440px;
-  max-width: calc(100vw - 48px);
+  inset: auto;
+  margin: 0;
   padding: 6px;
+  overflow-y: auto;
   border: 1px solid var(--line-strong);
   border-radius: 9px;
   background: var(--surface);
+  color: var(--ink);
   box-shadow: var(--shadow);
 }
 
@@ -83,20 +104,4 @@
   height: 1px;
   margin: 6px 4px;
   background: var(--line);
-}
-
-/* When the controls wrap onto their own row the control sits mid-row, and a 440px menu
-   anchored to its right edge would run under the sidebar (the page clips it). Anchor it
-   to the whole row instead (UrlBar's .controls is the positioned ancestor). */
-@container downloads (max-width: 760px) {
-  .wrap {
-    position: static;
-  }
-
-  .popover {
-    left: 0;
-    right: 0;
-    width: auto;
-    max-width: none;
-  }
 }

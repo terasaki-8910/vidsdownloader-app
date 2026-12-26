@@ -22,7 +22,8 @@ use vids_core::transfer::Http;
 use vids_core::types::JobState;
 
 use crate::browser::write_private_file;
-use crate::commands::job_options;
+use crate::commands::{apply_chosen_destination, job_options};
+use crate::method_options::validate_dest_dir;
 use crate::models::{PikPakSettings, Preset};
 use crate::sites::{self, Site};
 use crate::state::{AppState, TARGET_OS, lock_recover};
@@ -273,7 +274,7 @@ impl PikPakState {
     }
 
     /// What runs the queue's PikPak jobs.
-    pub fn downloader(&self, store: Arc<Mutex<Store>>) -> Downloader {
+    pub fn downloader(&self, store: Arc<Mutex<Store>>, work_dir: &Path) -> Downloader {
         let headers = vec![("Referer".to_owned(), "https://mypikpak.com/".to_owned())];
         Downloader::new(
             Arc::clone(&self.accounts) as Arc<dyn pikpak::LinkSource>,
@@ -282,6 +283,7 @@ impl PikPakState {
             Arc::clone(&self.limits),
             TARGET_OS,
         )
+        .with_staging(work_dir.join("partial"))
     }
 
     /// Removes, in the background, the copies in the user's drive that no download needs:
@@ -766,8 +768,10 @@ pub async fn pikpak_enqueue(
     token: String,
     file_ids: Vec<String>,
     tz_offset_seconds: i64,
+    dest_dir: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<u64>, String> {
+    validate_dest_dir(dest_dir.as_deref())?;
     let listing = state
         .pikpak
         .listing(&token)
@@ -783,11 +787,12 @@ pub async fn pikpak_enqueue(
             thumbnail_url: item.thumbnail_url.clone(),
             ..JobDetails::default()
         };
-        let options = JobOptions {
+        let mut options = JobOptions {
             pikpak: Some(item),
             comments: false,
             ..job_options(&settings, Preset::Best, tz_offset_seconds)
         };
+        apply_chosen_destination(&mut options, dest_dir.as_deref());
         let options = serde_json::to_value(options)
             .map_err(|error| format!("could not serialize job options: {error}"))?;
         queued.push(

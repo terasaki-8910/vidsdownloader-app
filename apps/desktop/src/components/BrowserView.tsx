@@ -64,6 +64,7 @@ import { useSites } from "../state/SitesContext";
 import { useSources } from "../state/SourcesContext";
 import { AddressTools } from "./AddressTools";
 import { FilterPopover } from "./FilterPopover";
+import { FolderMenu } from "./FolderMenu";
 import { IconButton } from "./IconButton";
 import { ImportOffer } from "./ImportOffer";
 import { PageImagesTray } from "./PageImagesTray";
@@ -147,6 +148,10 @@ export function BrowserView({ onOpenSites, onAddPikPakAccount, onLeaveLogin }: B
   const [draft, setDraft] = useState(browser.url ?? "");
   const [localError, setLocalError] = useState<string | null>(null);
   const [added, setAdded] = useState(false);
+  // The folder chosen in the tray for what is added from it; null for the usual one.
+  const [trayDir, setTrayDir] = useState<string | null>(null);
+  // The folder set for the collect method the tray's items came from.
+  const [methodDir, setMethodDir] = useState<string | null>(null);
   const addNextRef = useRef<HTMLButtonElement>(null);
   const [collect, setCollect] = useState<CollectState | null>(null);
   const [selectedUrls, setSelectedUrls] = useState<Record<string, boolean>>({});
@@ -619,6 +624,29 @@ ${collect.shape}` : null;
     observer.observe(foot);
     return () => observer.disconnect();
   }, [trayOpen]);
+
+  // A folder chosen for one tray does not wait for the next one.
+  useEffect(() => {
+    if (!trayOpen) setTrayDir(null);
+  }, [trayOpen]);
+
+  const methodKind = collect?.ruleId != null ? "rule" : savedFlowId !== null ? "flow" : null;
+  const methodId = collect?.ruleId ?? savedFlowId;
+  useEffect(() => {
+    setMethodDir(null);
+    if (methodKind === null) return undefined;
+    let current = true;
+    void ipc.call("methods_list", {}).then(
+      (methods) => {
+        const method = methods.find((item) => item.kind === methodKind && item.id === methodId);
+        if (current) setMethodDir(method?.destDir ?? null);
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [methodKind, methodId]);
 
   // 集める asked for by the page being opened (the add-site report's "open and collect"): start it
   // once that site's page has loaded and stayed loaded for a moment, as if it had been pressed. A
@@ -1114,6 +1142,7 @@ ${collect.shape}` : null;
           items: chosen.map((item) => ({ mediaUrl: item.url, pageUrl, title: item.title })),
           preset: settings.defaultPreset,
           method: collect.ruleId == null ? undefined : { kind: "rule", id: collect.ruleId },
+          destDir: trayDir,
         });
       } else if (collect && imagesChosen) {
         if (!browser.url) return;
@@ -1126,12 +1155,13 @@ ${collect.shape}` : null;
           id: page?.id ?? null,
           images: chosen.map((item, position) => ({ url: item.url, index: item.index ?? position + 1 })),
           method: collect.ruleId == null ? undefined : { kind: "rule", id: collect.ruleId },
+          destDir: trayDir,
         });
       } else if (chosen.length > 0) {
         await enqueue(
           chosen.map((item) => item.url),
           settings.defaultPreset,
-          collect?.ruleId == null ? undefined : { kind: "rule", id: collect.ruleId },
+          { method: collect?.ruleId == null ? undefined : { kind: "rule", id: collect.ruleId }, destDir: trayDir },
         );
       }
       const flowMethod = savedFlowId == null ? undefined : ({ kind: "flow", id: savedFlowId } as const);
@@ -1149,7 +1179,9 @@ ${collect.shape}` : null;
           }),
         ),
       ];
-      if (flowUrls.length > 0) await enqueue(flowUrls, settings.defaultPreset, flowMethod);
+      if (flowUrls.length > 0) {
+        await enqueue(flowUrls, settings.defaultPreset, { method: flowMethod, destDir: trayDir });
+      }
       const flowMedia = chosenFlow.filter((item) => item.page === null && item.media !== null);
       if (flow && flowMedia.length > 0) {
         await enqueuePageMedia({
@@ -1160,6 +1192,7 @@ ${collect.shape}` : null;
           })),
           preset: settings.defaultPreset,
           method: flowMethod,
+          destDir: trayDir,
         });
       }
       setAdded(true);
@@ -1509,7 +1542,7 @@ ${collect.shape}` : null;
         </div>
 
         {trayOpen && (
-          <aside ref={trayRef} className={styles.tray} aria-label={`${t.browser.foundLabel} ${trayItemCount}`}>
+          <aside ref={trayRef} className={styles.tray} data-menu-bounds aria-label={`${t.browser.foundLabel} ${trayItemCount}`}>
             <div className={styles.trayHead}>
               <div className={styles.trayTitleRow}>
                 <h2>
@@ -1939,6 +1972,7 @@ ${collect.shape}` : null;
             ))}
 
             <div ref={trayFootRef} className={styles.trayFoot}>
+              <FolderMenu value={trayDir} onChange={setTrayDir} methodDir={methodDir} wide />
               <button
                 type="button"
                 className={styles.primary}

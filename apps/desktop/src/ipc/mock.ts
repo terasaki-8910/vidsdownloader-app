@@ -2419,12 +2419,12 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
       return null;
 
     case "pikpak_enqueue": {
-      const { token, fileIds } = args as Commands["pikpak_enqueue"]["args"];
+      const { token, fileIds, destDir } = args as Commands["pikpak_enqueue"]["args"];
       const share = mockPikPakChosen(token, fileIds);
       const ids: number[] = [];
       for (const file of share.files) {
         const id = nextJobId++;
-        pikpakPathByJobId.set(id, [settings.downloadDir, "PikPak", share.title, ...file.folder, file.name].join("\\"));
+        pikpakPathByJobId.set(id, [destDir ?? settings.downloadDir, "PikPak", share.title, ...file.folder, file.name].join("\\"));
         const row: JobRow = {
           id,
           url: `https://mypikpak.com/s/open/${file.id}`,
@@ -2468,14 +2468,15 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
       return [...jobs.values()];
 
     case "enqueue_urls": {
-      const { urls, preset, tzOffsetSeconds, method: methodRef } = args as Commands["enqueue_urls"]["args"];
+      const { urls, preset, tzOffsetSeconds, method: methodRef, destDir } = args as Commands["enqueue_urls"]["args"];
       const method = methodRef && collectMethods.find((item) => item.kind === methodRef.kind && item.id === methodRef.id);
       const ids: number[] = [];
       for (const url of urls) {
         const id = nextJobId++;
         tzOffsetByJobId.set(id, tzOffsetSeconds);
         presetByJobId.set(id, method?.preset ?? preset);
-        if (method?.destDir) destDirByJobId.set(id, method.destDir);
+        const dir = destDir ?? method?.destDir;
+        if (dir) destDirByJobId.set(id, dir);
         const row: JobRow = {
           id,
           url,
@@ -2514,7 +2515,8 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
       const id = nextJobId++;
       tzOffsetByJobId.set(id, page.tzOffsetSeconds);
       const method = page.method && collectMethods.find((item) => item.kind === page.method?.kind && item.id === page.method?.id);
-      if (method?.destDir) destDirByJobId.set(id, method.destDir);
+      const dir = page.destDir ?? method?.destDir;
+      if (dir) destDirByJobId.set(id, dir);
       const row: JobRow = {
         id,
         url: page.pageUrl,
@@ -2554,7 +2556,8 @@ async function dispatch(cmd: keyof Commands, args: unknown): Promise<unknown> {
         const id = nextJobId++;
         tzOffsetByJobId.set(id, request.tzOffsetSeconds);
         presetByJobId.set(id, method?.preset ?? request.preset);
-        if (method?.destDir) destDirByJobId.set(id, method.destDir);
+        const dir = request.destDir ?? method?.destDir;
+        if (dir) destDirByJobId.set(id, dir);
         const row: JobRow = {
           id,
           url: item.pageUrl,

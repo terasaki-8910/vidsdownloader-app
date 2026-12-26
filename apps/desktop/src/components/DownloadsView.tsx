@@ -44,8 +44,8 @@ interface DownloadsViewProps {
 
 export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, onOpenToolsSettings, onLogin, onChooseMedia }: DownloadsViewProps) {
   const t = useT();
-  const { jobs, enqueue, cancel, retry, saveAgain } = useJobs();
-  const { settings, updateSettings, chooseDownloadDir, pickDownloadDir } = useSettings();
+  const { jobs, enqueue, destination, setDestination, cancel, retry, saveAgain } = useJobs();
+  const { settings, updateSettings } = useSettings();
   const { sources } = useSources();
   const { missing: missingTools, install: installTools } = useTools();
   const [clipboardUrl, setClipboardUrl] = useState<string | null>(null);
@@ -422,8 +422,8 @@ export function DownloadsView({ urlFieldRef, isWide, onFocusJob, onOpenDetail, o
           </div>
         )}
       </div>
-      <UrlBar textareaRef={urlFieldRef} defaultPreset={settings?.defaultPreset ?? "best"} downloadDir={settings?.downloadDir ?? ""} recentDownloadDirs={settings?.recentDownloadDirs ?? []} onAdd={(urls, preset) => void enqueue(urls, preset)} onChooseDownloadDir={chooseDownloadDir} onPickDownloadDir={() => void pickDownloadDir()} />
-      {clipboardUrl && <ClipboardBanner url={clipboardUrl} onAdd={() => { void enqueue([clipboardUrl], settings?.defaultPreset ?? "best"); setDismissedUrls((prev) => new Set(prev).add(clipboardUrl)); setClipboardUrl(null); }} onDismiss={() => { setDismissedUrls((prev) => new Set(prev).add(clipboardUrl)); setClipboardUrl(null); }} />}
+      <UrlBar textareaRef={urlFieldRef} defaultPreset={settings?.defaultPreset ?? "best"} destination={destination} onChooseDestination={setDestination} onAdd={(urls, preset) => void enqueue(urls, preset, { destDir: destination })} />
+      {clipboardUrl && <ClipboardBanner url={clipboardUrl} onAdd={() => { void enqueue([clipboardUrl], settings?.defaultPreset ?? "best", { destDir: destination }); setDismissedUrls((prev) => new Set(prev).add(clipboardUrl)); setClipboardUrl(null); }} onDismiss={() => { setDismissedUrls((prev) => new Set(prev).add(clipboardUrl)); setClipboardUrl(null); }} />}
       {missingTools.length > 0 && <ToolsNotice onInstall={() => { onOpenToolsSettings(); void installTools(); }} />}
       {notice && <div className={styles.notice} role="status"><TriangleAlert size={16} aria-hidden /><span>{notice}</span><IconButton label={t.common.close} size="sm" onClick={() => setNotice(null)}><X size={16} aria-hidden /></IconButton></div>}
       {jobs.length === 0 ? <EmptyState icon={<Inbox size={32} />} title={t.downloads.emptyTitle} body={t.downloads.emptyBody} /> : (

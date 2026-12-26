@@ -71,6 +71,8 @@ export const en: Translations = {
     folderLabel: "Save to",
     folderMenuHeading: "Save to",
     folderMenuOther: "Choose another folder…",
+    folderOfMethod: (folder) => `This method's folder (${folder})`,
+    folderPickFailed: "The folder picker could not be opened",
     add: "Add",
   },
 
@@ -168,6 +170,7 @@ export const en: Translations = {
     DriveFull: "Your PikPak drive is full (empty its trash too; Settings > PikPak can delete the copies once saved)",
     DailyLimit: "Your PikPak account's download limit is reached (the daily limit resets around 0:00 Singapore time)",
     DiskFull: "Not enough free space in the destination",
+    DestinationMissing: "The destination folder was not found",
     Unknown: "An unknown error occurred",
   },
 
@@ -664,7 +667,6 @@ export const en: Translations = {
     selected: (count, size) => (size === null ? `${count} selected` : `${count} selected · ${size}`),
     selectedHidden: (count) => ` (${count} not shown)`,
     destination: "Save to",
-    change: "Change",
     selectAll: "Select all",
     selectAllFolders: "Select all folders",
     download: (count) => `Download ${count} ${count === 1 ? "file" : "files"}`,

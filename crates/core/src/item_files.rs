@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::naming::TargetOs;
+use crate::naming::{MAX_NAME_BYTES, TargetOs};
 
 /// Extensions of video and audio files; only these get a thumbnail side file.
 const MEDIA_EXTENSIONS: &[&str] = &[
@@ -28,8 +28,6 @@ const THUMBNAIL_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 const COMMENT_SUFFIXES: &[&str] = &[".comments.json", ".comments.ass", ".danmaku.xml"];
 /// Longest subtitle language tag accepted in `<stem>.<lang>.<ext>`.
 const MAX_LANGUAGE_LEN: usize = 20;
-/// Longest file name, in UTF-8 bytes.
-const MAX_NAME_BYTES: usize = 255;
 /// Longest full path on Windows, in UTF-16 units (MAX_PATH without the terminating NUL).
 const MAX_WINDOWS_PATH_UNITS: usize = 259;
 /// Device names Windows reserves, with or without an extension, in any case.
@@ -162,8 +160,8 @@ pub enum RenameError {
     /// A device name Windows reserves (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
     #[error("\"{0}\" is a device name Windows reserves")]
     ReservedName(String),
-    /// A new file name (the main file's or a side file's) is longer than 255 bytes.
-    #[error("the new file name {0:?} is longer than 255 bytes")]
+    /// A new file name (the main file's or a side file's) is longer than 250 bytes.
+    #[error("the new file name {0:?} is longer than 250 bytes")]
     NameTooLong(String),
     /// A new full path is longer than Windows' 259 characters.
     #[error("the new path {} is longer than 259 characters", .0.display())]
@@ -248,7 +246,7 @@ pub fn validate_new_stem(name: &str) -> Result<&str, RenameError> {
 /// is left out of the plan. The main file's move comes first.
 ///
 /// Refused when `new_name` fails [`validate_new_stem`] or equals the current stem, when a
-/// new file name is longer than 255 bytes (UTF-8) or, for [`TargetOs::Windows`], a new full
+/// new file name is longer than 250 bytes (UTF-8) or, for [`TargetOs::Windows`], a new full
 /// path longer than 259 UTF-16 units, or when any target already exists (a change of case
 /// only, the same file on a case-insensitive disk, is allowed).
 pub fn plan_rename(

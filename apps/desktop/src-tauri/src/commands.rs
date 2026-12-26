@@ -27,7 +27,7 @@ use crate::library_commands::{
     clear_app_http_cache, finish_erasing_job_records, forget_library_rows,
 };
 use crate::media::job_file_path;
-use crate::method_options::{overrides_dest_dir, overrides_preset};
+use crate::method_options::{overrides_dest_dir, overrides_preset, validate_dest_dir};
 use crate::methods::{QueueMethod, method_options, record_method_use as record_use, unix_now};
 use crate::models::{
     JobRemoved, JobRow, LibraryRow, Preset, Settings, ToolId, ToolPhase, ToolProgress, ToolStatus,
@@ -131,11 +131,15 @@ pub async fn enqueue_urls(
     preset: Preset,
     tz_offset_seconds: i64,
     method: Option<QueueMethod>,
+    dest_dir: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<u64>, String> {
+    validate_dest_dir(dest_dir.as_deref())?;
     let settings = lock_recover(&state.settings).clone();
     let (method, overrides) = resolved_method(&state, method);
-    let options = job_options_with_method(&settings, preset, tz_offset_seconds, overrides.as_ref());
+    let mut options =
+        job_options_with_method(&settings, preset, tz_offset_seconds, overrides.as_ref());
+    apply_chosen_destination(&mut options, dest_dir.as_deref());
     let options = serde_json::to_value(options)
         .map_err(|error| format!("could not serialize job options: {error}"))?;
 
@@ -163,11 +167,13 @@ pub async fn enqueue_page_media(
     preset: Preset,
     tz_offset_seconds: i64,
     method: Option<QueueMethod>,
+    dest_dir: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<u64>, String> {
     if items.is_empty() {
         return Err("no page media were chosen".to_owned());
     }
+    validate_dest_dir(dest_dir.as_deref())?;
     if items.len() > MAX_PAGE_MEDIA {
         return Err(format!(
             "at most {MAX_PAGE_MEDIA} page media can be queued at once"
@@ -192,6 +198,7 @@ pub async fn enqueue_page_media(
         )?;
         let mut options = options;
         apply_destination_override(&mut options, overrides.as_ref());
+        apply_chosen_destination(&mut options, dest_dir.as_deref());
         let media_url = options
             .page_media
             .as_ref()
@@ -269,8 +276,10 @@ pub async fn enqueue_page_images(
     images: Vec<PageImageArg>,
     tz_offset_seconds: Option<i64>,
     method: Option<QueueMethod>,
+    dest_dir: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
+    validate_dest_dir(dest_dir.as_deref())?;
     let page_url = page_url.trim().to_owned();
     if !is_http_url(&page_url) {
         return Err("pageUrl must be an http(s) URL".to_owned());
@@ -292,6 +301,7 @@ pub async fn enqueue_page_images(
         tz_offset_seconds.unwrap_or(0),
     );
     apply_destination_override(&mut options, overrides.as_ref());
+    apply_chosen_destination(&mut options, dest_dir.as_deref());
     options.site_name = Some(site_name);
     options.page_images = Some(page);
     let options = serde_json::to_value(options)
@@ -336,6 +346,14 @@ fn job_options_with_method(
 
 fn apply_destination_override(options: &mut JobOptions, overrides: Option<&serde_json::Value>) {
     if let Some(dir) = overrides.and_then(overrides_dest_dir) {
+        options.dest_dir = PathBuf::from(dir);
+    }
+}
+
+/// The folder chosen for just this addition goes before the collect method's and the
+/// download folder. The caller has checked that it is absolute.
+pub(crate) fn apply_chosen_destination(options: &mut JobOptions, chosen: Option<&str>) {
+    if let Some(dir) = chosen {
         options.dest_dir = PathBuf::from(dir);
     }
 }
@@ -1315,6 +1333,28 @@ mod tests {
         let options = job_options_with_method(&settings, Preset::Best, 0, Some(&preset_only));
         assert_eq!(options.dest_dir, general_dir);
         assert_eq!(options.preset, vids_core::args::Preset::AudioM4a);
+    }
+
+    #[test]
+    fn the_folder_chosen_for_one_addition_goes_before_every_other() {
+        let base = std::env::current_dir().unwrap();
+        let (general, method, chosen) = (
+            base.join("general"),
+            base.join("method"),
+            base.join("chosen"),
+        );
+        let settings = Settings::defaults(general.to_string_lossy().into_owned());
+        let overrides = json!({ "destDir": method.to_string_lossy() });
+        for overrides in [None, Some(&overrides)] {
+            let mut options = job_options_with_method(&settings, Preset::Best, 0, overrides);
+            let without = options.dest_dir.clone();
+            apply_chosen_destination(&mut options, None);
+            assert_eq!(options.dest_dir, without);
+            apply_chosen_destination(&mut options, Some(&chosen.to_string_lossy()));
+            assert_eq!(options.dest_dir, chosen);
+        }
+        assert_eq!(settings.download_dir, general.to_string_lossy());
+        assert!(validate_dest_dir(Some("videos")).is_err());
     }
 
     #[test]

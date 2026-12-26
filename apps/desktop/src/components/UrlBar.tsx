@@ -17,21 +17,18 @@ function parseUrls(text: string): string[] {
 interface UrlBarProps {
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   defaultPreset: Preset;
-  downloadDir: string;
-  recentDownloadDirs: string[];
+  /** The folder to save in, kept until it is changed; null for the download folder. */
+  destination: string | null;
+  onChooseDestination: (path: string | null) => void;
   onAdd: (urls: string[], preset: Preset) => void;
-  onChooseDownloadDir: (path: string) => void;
-  onPickDownloadDir: () => void;
 }
 
 export function UrlBar({
   textareaRef,
   defaultPreset,
-  downloadDir,
-  recentDownloadDirs,
+  destination,
+  onChooseDestination,
   onAdd,
-  onChooseDownloadDir,
-  onPickDownloadDir,
 }: UrlBarProps) {
   const t = useT();
   const [text, setText] = useState("");
@@ -71,7 +68,7 @@ export function UrlBar({
   }
 
   return (
-    <div className={styles.urlbar} onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
+    <div className={styles.urlbar} data-menu-bounds onDragOver={(e) => e.preventDefault()} onDrop={handleDrop}>
       <div className={styles.field} ref={wrapRef}>
         <Plus size={18} aria-hidden className={styles.fieldIcon} />
         <textarea
@@ -107,12 +104,7 @@ export function UrlBar({
           <ChevronDown size={16} aria-hidden className={styles.selectChevron} />
         </label>
 
-        <FolderMenu
-          downloadDir={downloadDir}
-          recentDownloadDirs={recentDownloadDirs}
-          onChoose={onChooseDownloadDir}
-          onPickOther={onPickDownloadDir}
-        />
+        <FolderMenu value={destination} onChange={onChooseDestination} />
 
         <button type="button" className={styles.addButton} onClick={submit} disabled={!canAdd}>
           {t.urlbar.add}

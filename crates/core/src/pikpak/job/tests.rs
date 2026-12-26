@@ -120,6 +120,29 @@ impl World {
         Self::with_source(dir, store, source, links, SHORT_DAY)
     }
 
+    /// Everything below a folder named `drive` is taken for a network drive.
+    fn with_network_drive(url: String) -> Self {
+        let links = Arc::new(FakeLinks {
+            next: Mutex::new(Box::new(move |_| plain(url.clone()))),
+            asked: AtomicUsize::new(0),
+            let_go: Mutex::default(),
+            given: Mutex::default(),
+        });
+        let source = Arc::clone(&links) as Arc<dyn LinkSource>;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        Self::with_downloader(
+            tempfile::tempdir().unwrap(),
+            store,
+            source,
+            links,
+            SHORT_DAY,
+            |dir, mut downloader| {
+                downloader.is_remote = |folder| folder.ends_with("drive");
+                downloader.with_staging(dir.join("partial"))
+            },
+        )
+    }
+
     /// Jobs whose links come from `source`; `links` is what the tests look at.
     fn with_source(
         dir: tempfile::TempDir,
@@ -127,6 +150,19 @@ impl World {
         source: Arc<dyn LinkSource>,
         links: Arc<FakeLinks>,
         limit_wait: fn(i64, u32) -> Duration,
+    ) -> Self {
+        Self::with_downloader(dir, store, source, links, limit_wait, |_, downloader| {
+            downloader
+        })
+    }
+
+    fn with_downloader(
+        dir: tempfile::TempDir,
+        store: Arc<Mutex<Store>>,
+        source: Arc<dyn LinkSource>,
+        links: Arc<FakeLinks>,
+        limit_wait: fn(i64, u32) -> Duration,
+        change: impl FnOnce(&Path, Downloader) -> Downloader,
     ) -> Self {
         let limits = Arc::new(Limits::new(2, 2, OwnCopies::Keep));
         let mut downloader = Downloader::new(
@@ -138,6 +174,7 @@ impl World {
         );
         downloader.waits = [10, 20, 30, 40, 50].map(Duration::from_millis);
         downloader.limit_wait = limit_wait;
+        let downloader = change(dir.path(), downloader);
         let queue = Queue::with_store(Runner(downloader), 1, Arc::clone(&store));
         Self {
             dir,
@@ -480,6 +517,124 @@ async fn only_a_job_with_a_partial_file_keeps_its_path() {
     assert_eq!(world.ended(id).await.state, JobState::Failed);
     let target = world.stored_target(id).expect("the bytes are kept");
     assert!(transfer::part_path(&target).is_file());
+}
+
+/// What is on a network drive is sent to its server, so only complete files go there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_file_is_not_put_on_a_network_drive() {
+    let data = content(3 * MIB + 5);
+    let source = Arc::clone(&data);
+    let answered = AtomicUsize::new(0);
+    let server = Server::start(
+        move |request| match answered.fetch_add(1, Ordering::SeqCst) {
+            0 => Answer::range(&source, request.range).cut_after(2 * MIB),
+            1..30 => Answer::status(403),
+            _ => Answer::range(&source, request.range),
+        },
+    );
+    let world = World::with_network_drive(server.url.clone());
+    let (drive, partial) = (
+        world.dir.path().join("drive"),
+        world.dir.path().join("partial"),
+    );
+    let away = world.dir.path().join("away");
+    let mut options = world.options(item("one", &data));
+    options["dest_dir"] = serde_json::json!(drive);
+    let id = world
+        .queue
+        .enqueue("https://mypikpak.com/s/VOshare", options);
+    assert_eq!(world.ended(id).await.state, JobState::Failed);
+    let kept = world.stored_target(id).expect("the bytes are kept");
+    assert!(kept.starts_with(&partial) && transfer::part_path(&kept).is_file());
+    assert_eq!(std::fs::read_dir(&drive).unwrap().count(), 0);
+
+    // The rest arrives while the drive is away: the complete file waits on this computer.
+    std::fs::rename(&drive, &away).unwrap();
+    std::fs::write(&drive, b"").unwrap();
+    for _ in 0..40 {
+        world.queue.retry(id).unwrap();
+        let job = world.ended(id).await;
+        if failure_of(&job).category == ErrorCategory::DestinationMissing {
+            break;
+        }
+    }
+    assert_eq!(
+        failure_of(&world.job(id)).category,
+        ErrorCategory::DestinationMissing
+    );
+    assert_eq!(world.stored_target(id), Some(kept));
+
+    // Back again: it is moved there without another download.
+    std::fs::remove_file(&drive).unwrap();
+    std::fs::rename(&away, &drive).unwrap();
+    let requests = server.requests();
+    world.queue.retry(id).unwrap();
+    let job = world.ended(id).await;
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(server.requests(), requests);
+    let path = PathBuf::from(job.outcome.unwrap().output_path.unwrap());
+    assert!(path.starts_with(&drive) && path.ends_with("a： b/one.mp4"));
+    assert!(std::fs::read(&path).unwrap() == *data);
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+        1
+    );
+    assert_eq!(std::fs::read_dir(&partial).unwrap().count(), 0);
+    assert_eq!(world.stored_target(id), None);
+}
+
+/// A network drive that is not connected: the job says so, and what was downloaded to it is
+/// gone on with once it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_goes_on_after_its_drive_was_away() {
+    let data = content(3 * MIB);
+    let source = Arc::clone(&data);
+    let answered = AtomicUsize::new(0);
+    let server = Server::start(move |request| {
+        if answered.fetch_add(1, Ordering::SeqCst) == 0 {
+            Answer::range(&source, request.range).cut_after(2 * MIB)
+        } else if answered.load(Ordering::SeqCst) < 30 {
+            Answer::status(403)
+        } else {
+            Answer::range(&source, request.range)
+        }
+    });
+    let url = server.url.clone();
+    let world = World::new(move |_| plain(url.clone()));
+    let (drive, away) = (
+        world.dir.path().join("drive"),
+        world.dir.path().join("away"),
+    );
+    let mut options = world.options(item("one", &data));
+    options["dest_dir"] = serde_json::json!(drive);
+    let id = world
+        .queue
+        .enqueue("https://mypikpak.com/s/VOshare", options);
+    assert_eq!(world.ended(id).await.state, JobState::Failed);
+    let target = world.stored_target(id).expect("the bytes are kept");
+    assert!(target.starts_with(&drive));
+
+    // A file in the drive's place, so nothing can be made there.
+    std::fs::rename(&drive, &away).unwrap();
+    std::fs::write(&drive, b"").unwrap();
+    world.queue.retry(id).unwrap();
+    let job = world.ended(id).await;
+    assert_eq!(failure_of(&job).category, ErrorCategory::DestinationMissing);
+    assert_eq!(world.stored_target(id), Some(target.clone()));
+
+    std::fs::remove_file(&drive).unwrap();
+    std::fs::rename(&away, &drive).unwrap();
+    for _ in 0..40 {
+        world.queue.retry(id).unwrap();
+        if world.ended(id).await.state == JobState::Done {
+            break;
+        }
+    }
+    assert!(std::fs::read(&target).unwrap() == *data);
+    assert_eq!(
+        std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

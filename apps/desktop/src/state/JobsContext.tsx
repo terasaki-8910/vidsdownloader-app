@@ -10,6 +10,14 @@ export type PageImagesRequest = Omit<Commands["enqueue_page_images"]["args"], "t
 /** enqueue_page_media's arguments without the UTC offset, which this context adds. */
 export type PageMediaRequest = Omit<Commands["enqueue_page_media"]["args"], "tzOffsetSeconds">;
 
+/** What an addition may bring with it. */
+export interface AddOptions {
+  /** The collect method the URLs came from; its folder and quality then apply. */
+  method?: CollectMethodRef;
+  /** The folder to save in, before the method's and the download folder. */
+  destDir?: string | null;
+}
+
 interface JobsContextValue {
   jobs: JobRow[];
   /**
@@ -23,7 +31,13 @@ interface JobsContextValue {
    * Queues the URLs and resolves to the job ids. PikPak share links are not queued: they open
    * the share picker, where the files are chosen (so only call this for a click of the user's).
    */
-  enqueue: (urls: string[], preset: Preset, method?: CollectMethodRef) => Promise<number[]>;
+  enqueue: (urls: string[], preset: Preset, options?: AddOptions) => Promise<number[]>;
+  /**
+   * The folder the Downloads view adds to, until it is changed again; null for the download
+   * folder. It lasts as long as the app runs and concerns nothing added elsewhere.
+   */
+  destination: string | null;
+  setDestination: (path: string | null) => void;
   /** Queues one job that saves the chosen images of a page directly; resolves to its id. */
   enqueuePageImages: (page: PageImagesRequest) => Promise<number>;
   /** Queues one direct-stream job per item and resolves to their ids. */
@@ -40,6 +54,7 @@ const JobsContext = createContext<JobsContextValue | null>(null);
 export function JobsProvider({ children }: { children: ReactNode }) {
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [presetByJobId, setPresetByJobId] = useState<Record<number, Preset>>({});
+  const [destination, setDestination] = useState<string | null>(null);
   const { openShare } = usePikPak();
 
   useEffect(() => {
@@ -128,16 +143,16 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     [presetByJobId],
   );
 
-  const enqueue = useCallback(async (requested: string[], preset: Preset, method?: CollectMethodRef) => {
+  const enqueue = useCallback(async (requested: string[], preset: Preset, { method, destDir }: AddOptions = {}) => {
     const urls = requested.filter((url) => !isPikPakShareUrl(url));
     if (urls.length < requested.length) {
-      for (const url of requested.filter(isPikPakShareUrl)) openShare(url);
+      for (const url of requested.filter(isPikPakShareUrl)) openShare(url, destDir);
       if (urls.length === 0) return [];
     }
     // Computed here, once, for every caller (the URL bar and the clipboard
     // banner both go through this method).
     const tzOffsetSeconds = localTzOffsetSeconds();
-    const ids = await ipc.call("enqueue_urls", { urls, preset, tzOffsetSeconds, method });
+    const ids = await ipc.call("enqueue_urls", { urls, preset, tzOffsetSeconds, method, destDir });
     setPresetByJobId((prev) => {
       const next = { ...prev };
       for (const id of ids) next[id] = preset;
@@ -178,7 +193,7 @@ export function JobsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <JobsContext.Provider value={{ jobs, presetFor, enqueue, enqueuePageImages, enqueuePageMedia, cancel, retry, choosePageMedia, saveAgain }}>
+    <JobsContext.Provider value={{ jobs, presetFor, enqueue, destination, setDestination, enqueuePageImages, enqueuePageMedia, cancel, retry, choosePageMedia, saveAgain }}>
       {children}
     </JobsContext.Provider>
   );

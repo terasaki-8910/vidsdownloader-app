@@ -75,11 +75,11 @@
 }
 
 .selectChevron {
+  flex: none;
   color: var(--muted);
 }
 
 .controls {
-  position: relative; /* anchors the folder menu once the row spans the whole bar */
   flex: 0 1 auto;
   min-width: 0;
   margin-inline-start: auto;

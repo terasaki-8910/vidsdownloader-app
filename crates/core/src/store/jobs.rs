@@ -190,6 +190,7 @@ fn error_category_str(category: ErrorCategory) -> &'static str {
         ErrorCategory::DriveFull => "drive_full",
         ErrorCategory::DailyLimit => "daily_limit",
         ErrorCategory::DiskFull => "disk_full",
+        ErrorCategory::DestinationMissing => "destination_missing",
         ErrorCategory::Unknown => "unknown",
     }
 }
@@ -212,6 +213,7 @@ fn parse_error_category(value: &str) -> Result<ErrorCategory, StoreError> {
         "drive_full" => Ok(ErrorCategory::DriveFull),
         "daily_limit" => Ok(ErrorCategory::DailyLimit),
         "disk_full" => Ok(ErrorCategory::DiskFull),
+        "destination_missing" => Ok(ErrorCategory::DestinationMissing),
         "unknown" => Ok(ErrorCategory::Unknown),
         other => Err(StoreError::InvalidEnumValue {
             type_name: "ErrorCategory",

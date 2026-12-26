@@ -31,6 +31,7 @@ export type ErrorCategory =
   | "DriveFull"
   | "DailyLimit"
   | "DiskFull"
+  | "DestinationMissing"
   | "Unknown";
 
 /** What the probe found about a video; absent until probing has finished. */
@@ -690,9 +691,17 @@ export interface ToolProgress {
 export interface Commands {
   queue_snapshot: { args: Record<string, never>; result: JobRow[] };
   /** tzOffsetSeconds: -new Date().getTimezoneOffset() * 60, the local UTC offset used
-   *  to date files (the webview knows it reliably on every OS). */
+   *  to date files (the webview knows it reliably on every OS).
+   *  destDir, here and in the other enqueue commands: the absolute folder to save in, before
+   *  the method's own and the download folder; null or absent uses those. */
   enqueue_urls: {
-    args: { urls: string[]; preset: Preset; tzOffsetSeconds: number; method?: CollectMethodRef | null };
+    args: {
+      urls: string[];
+      preset: Preset;
+      tzOffsetSeconds: number;
+      method?: CollectMethodRef | null;
+      destDir?: string | null;
+    };
     result: number[];
   };
   /**
@@ -712,6 +721,7 @@ export interface Commands {
       images: { url: string; index: number }[];
       tzOffsetSeconds: number;
       method?: CollectMethodRef | null;
+      destDir?: string | null;
     };
     result: number;
   };
@@ -726,6 +736,7 @@ export interface Commands {
       preset: Preset;
       tzOffsetSeconds: number;
       method?: CollectMethodRef | null;
+      destDir?: string | null;
     };
     result: number[];
   };
@@ -753,11 +764,11 @@ export interface Commands {
   pikpak_close: { args: { token: string }; result: null };
   /**
    * Queues one job per chosen file, in the listing's order, saved as
-   * "<download folder>/<saveFolder>/<folders>/<file name>". Returns the job ids. Rejects an
+   * "<destDir or download folder>/<saveFolder>/<folders>/<file name>". Returns the job ids. Rejects an
    * empty choice and a token whose listing was dropped. The listing stays open.
    */
   pikpak_enqueue: {
-    args: { token: string; fileIds: string[]; tzOffsetSeconds: number };
+    args: { token: string; fileIds: string[]; tzOffsetSeconds: number; destDir?: string | null };
     result: number[];
   };
   /** The download record of a job, oldest first; empty for jobs that keep none (yt-dlp's). */

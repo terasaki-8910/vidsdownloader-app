@@ -6,9 +6,9 @@ interface SettingsContextValue {
   /** null until the first get_settings resolves. */
   settings: Settings | null;
   updateSettings: (patch: Partial<Settings>) => void;
-  /** Makes `path` the download folder and moves it to the front of the recent list. */
-  chooseDownloadDir: (path: string) => void;
-  /** Opens the OS folder picker; a picked folder goes through chooseDownloadDir. */
+  /** Moves `path` to the front of the recent folders; the download folder stays. */
+  rememberDir: (path: string) => void;
+  /** Opens the OS folder picker; a picked folder becomes the download folder. */
   pickDownloadDir: () => Promise<void>;
 }
 
@@ -53,13 +53,24 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     [updateSettings],
   );
 
+  const rememberDir = useCallback(
+    (path: string) => {
+      const recent = latest.current?.recentDownloadDirs ?? [];
+      if (recent[0] === path) return;
+      updateSettings({
+        recentDownloadDirs: [...new Set([path, ...recent])].slice(0, MAX_RECENT_DOWNLOAD_DIRS),
+      });
+    },
+    [updateSettings],
+  );
+
   const pickDownloadDir = useCallback(async () => {
     const selected = await ipc.call("pick_download_dir", {});
     if (selected !== null) chooseDownloadDir(selected);
   }, [chooseDownloadDir]);
 
   return (
-    <SettingsContext.Provider value={{ settings, updateSettings, chooseDownloadDir, pickDownloadDir }}>
+    <SettingsContext.Provider value={{ settings, updateSettings, rememberDir, pickDownloadDir }}>
       {children}
     </SettingsContext.Provider>
   );

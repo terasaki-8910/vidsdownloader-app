@@ -139,7 +139,8 @@ pub struct PikPakItem {
     /// viewers of most shared videos: from then on only a copy is asked for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_is_short: bool,
-    /// Where the file is saved, once decided: a retry continues the same partial file.
+    /// Where the partial file is, once decided: a retry continues it. It is the path the file
+    /// is saved at, or one in the app's own folder when that is on a network drive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<PathBuf>,
 }

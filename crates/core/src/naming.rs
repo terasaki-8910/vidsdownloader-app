@@ -178,7 +178,13 @@ fn render_with_suffix(
     }
 }
 
-/// Find the largest raw title byte budget that fits the target filesystem.
+/// The longest file or folder name, in UTF-8 bytes, that is made when a title can be cut to
+/// it. Windows itself allows more, but Nextcloud refuses names over 250 bytes (and Linux over
+/// 255): such a file is saved on the PC and never reaches the server.
+pub const MAX_NAME_BYTES: usize = 250;
+
+/// Find the largest raw title byte budget that fits the target filesystem, with names of at
+/// most [`MAX_NAME_BYTES`] unless the parts other than the title are longer than that.
 pub fn title_budget(
     template: &NameTemplate,
     context: &NamingContext,
@@ -208,14 +214,32 @@ pub fn title_budget_with_suffix(
 ) -> Result<Option<usize>, NamingError> {
     let title_len = info.title.as_deref().unwrap_or_default().len();
     let mut candidate = context.clone();
-    candidate.title_budget_bytes = None;
-    if path_fits_with_suffix(template, &candidate, info, dest_dir, target, file_suffix)? {
-        return Ok(None);
-    }
-    for budget in (0..=title_len).rev() {
-        candidate.title_budget_bytes = Some(budget);
-        if path_fits_with_suffix(template, &candidate, info, dest_dir, target, file_suffix)? {
-            return Ok(Some(budget));
+    for names in [Names::Portable, Names::System] {
+        candidate.title_budget_bytes = None;
+        if path_fits_with_suffix(
+            template,
+            &candidate,
+            info,
+            dest_dir,
+            target,
+            file_suffix,
+            names,
+        )? {
+            return Ok(None);
+        }
+        for budget in (0..=title_len).rev() {
+            candidate.title_budget_bytes = Some(budget);
+            if path_fits_with_suffix(
+                template,
+                &candidate,
+                info,
+                dest_dir,
+                target,
+                file_suffix,
+                names,
+            )? {
+                return Ok(Some(budget));
+            }
         }
     }
     Err(NamingError::DestinationTooLong)
@@ -540,6 +564,15 @@ fn sanitize_path_parts(parts: &[String]) -> Vec<String> {
     sanitized
 }
 
+/// Which names a path may have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// At most [`MAX_NAME_BYTES`] each.
+    Portable,
+    /// Whatever the target system takes.
+    System,
+}
+
 #[cfg(test)]
 fn path_fits(
     template: &NameTemplate,
@@ -547,6 +580,7 @@ fn path_fits(
     info: &VideoInfo,
     dest_dir: &str,
     target: TargetOs,
+    names: Names,
 ) -> Result<bool, NamingError> {
     let ext = sanitize_filename(info.ext.as_deref().unwrap_or_default());
     path_fits_with_suffix(
@@ -556,6 +590,7 @@ fn path_fits(
         dest_dir,
         target,
         &format!(".{ext}"),
+        names,
     )
 }
 
@@ -566,9 +601,23 @@ fn path_fits_with_suffix(
     dest_dir: &str,
     target: TargetOs,
     file_suffix: &str,
+    names: Names,
 ) -> Result<bool, NamingError> {
     const INTERMEDIATE_SUFFIX_RESERVE: usize = 20;
     let components = render_with_suffix(template, context, info, target, file_suffix)?;
+    let names_fit = |limit: usize| {
+        components.iter().enumerate().all(|(index, part)| {
+            let reserve = if index + 1 == components.len() {
+                INTERMEDIATE_SUFFIX_RESERVE
+            } else {
+                0
+            };
+            part.len() + reserve <= limit
+        })
+    };
+    if names == Names::Portable && !names_fit(MAX_NAME_BYTES) {
+        return Ok(false);
+    }
     Ok(match target {
         TargetOs::Windows => {
             let component_units: usize = components
@@ -584,21 +633,12 @@ fn path_fits_with_suffix(
         }
         TargetOs::MacOs => {
             let destination_components_fit = dest_dir.split('/').all(|part| part.len() <= 255);
-            let rendered_components_fit = components.iter().enumerate().all(|(index, part)| {
-                part.len()
-                    + if index + 1 == components.len() {
-                        INTERMEDIATE_SUFFIX_RESERVE
-                    } else {
-                        0
-                    }
-                    <= 255
-            });
             let whole = dest_dir.len()
                 + usize::from(!components.is_empty())
                 + components.iter().map(String::len).sum::<usize>()
                 + components.len().saturating_sub(1)
                 + INTERMEDIATE_SUFFIX_RESERVE;
-            destination_components_fit && rendered_components_fit && whole <= 1023
+            destination_components_fit && names_fit(255) && whole <= 1023
         }
     })
 }
@@ -668,9 +708,55 @@ mod tests {
                 &limited,
                 &info(&title),
                 "C:\\out",
-                TargetOs::Windows
+                TargetOs::Windows,
+                Names::Portable,
             )
             .unwrap()
+        );
+    }
+
+    /// The name `title` gets below `C:\\out`, and the folder it is in.
+    fn windows_name(template: &NameTemplate, info: &VideoInfo) -> Vec<String> {
+        let mut limited = context();
+        limited.title_budget_bytes =
+            title_budget(template, &limited, info, "C:\\out", TargetOs::Windows).unwrap();
+        render_with_suffix(template, &limited, info, TargetOs::Windows, ".mp4").unwrap()
+    }
+
+    #[test]
+    fn a_long_japanese_title_becomes_a_name_nextcloud_takes() {
+        // 200 characters are fine for Windows, but 600 bytes are not for a server.
+        let name = windows_name(&title_template(), &info(&"動".repeat(200)));
+        assert!(name[0].len() <= MAX_NAME_BYTES, "{} bytes", name[0].len());
+        assert!(
+            name[0].len() > MAX_NAME_BYTES - 25,
+            "{} bytes",
+            name[0].len()
+        );
+        assert!(name[0].ends_with("動.mp4"));
+        // A name that fits stays whole.
+        let whole = "動".repeat(70);
+        assert_eq!(
+            windows_name(&title_template(), &info(&whole)),
+            [format!("{whole}.mp4")]
+        );
+    }
+
+    #[test]
+    fn a_folder_name_that_cannot_be_cut_does_not_stop_the_download() {
+        let template = NameTemplate {
+            folders: vec![vec![Part::Field {
+                field: Token::Uploader,
+            }]],
+            ..title_template()
+        };
+        let info = VideoInfo {
+            uploader: Some("名".repeat(90)),
+            ..info("title")
+        };
+        assert_eq!(
+            windows_name(&template, &info),
+            ["名".repeat(90), "title.mp4".to_owned()]
         );
     }
 
@@ -694,20 +780,20 @@ mod tests {
             let dest = "d".repeat(dest_len);
             let target = if windows { TargetOs::Windows } else { TargetOs::MacOs };
             match title_budget(&title_template(), &context(), &info(&title), &dest, target) {
-                Ok(None) => prop_assert!(path_fits(&title_template(), &context(), &info(&title), &dest, target).unwrap()),
+                Ok(None) => prop_assert!(path_fits(&title_template(), &context(), &info(&title), &dest, target, Names::Portable).unwrap()),
                 Ok(Some(budget)) => {
                     let mut limited = context();
                     limited.title_budget_bytes = Some(budget);
-                    prop_assert!(path_fits(&title_template(), &limited, &info(&title), &dest, target).unwrap());
+                    prop_assert!(path_fits(&title_template(), &limited, &info(&title), &dest, target, Names::Portable).unwrap());
                     if budget < title.len() {
                         limited.title_budget_bytes = Some(budget + 1);
-                        prop_assert!(!path_fits(&title_template(), &limited, &info(&title), &dest, target).unwrap());
+                        prop_assert!(!path_fits(&title_template(), &limited, &info(&title), &dest, target, Names::Portable).unwrap());
                     }
                 }
                 Err(NamingError::DestinationTooLong) => {
                     let mut empty = context();
                     empty.title_budget_bytes = Some(0);
-                    prop_assert!(!path_fits(&title_template(), &empty, &info(&title), &dest, target).unwrap());
+                    prop_assert!(!path_fits(&title_template(), &empty, &info(&title), &dest, target, Names::System).unwrap());
                 }
                 Err(error) => prop_assert!(false, "unexpected error: {error}"),
             }

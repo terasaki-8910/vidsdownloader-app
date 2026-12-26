@@ -2,15 +2,17 @@
 //! adjusted only where the operating system would refuse them.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use crate::naming::{TargetOs, sanitize_file_part};
-use crate::transfer;
+use crate::naming::{MAX_NAME_BYTES, TargetOs, sanitize_file_part};
+use crate::queue::CancelToken;
+use crate::transfer::{self, PartFile};
 
 /// Room for ` (99)` and the partial download's `.part.json.new`.
 const SUFFIX_RESERVE: usize = 20;
+const COPY_BUFFER: usize = 4 * 1024 * 1024;
 /// The longest extension kept whole when a name is shortened, dot included.
 const MAX_EXTENSION: usize = 12;
 /// A folder name is never shortened below this many units.
@@ -22,7 +24,7 @@ const RESERVED: &[&str] = &["con", "prn", "aux", "nul"];
 /// The save path for `folders`/`name` below `dest_dir`. Characters the system refuses are
 /// replaced as in every other file name of the app. A path too long for the system is
 /// shortened in its file name first, then in its folder names, longest first; `None` when
-/// even that does not fit.
+/// even that does not fit. No name is longer than [`MAX_NAME_BYTES`].
 pub fn target_path(
     dest_dir: &Path,
     folders: &[String],
@@ -39,8 +41,9 @@ pub fn target_path(
     };
 
     for part in &mut parts {
-        *part = shorten(part, single, os);
+        *part = shorten_bytes(&shorten(part, single, os), MAX_NAME_BYTES);
     }
+    let stem = &shorten_bytes(stem, MAX_NAME_BYTES - SUFFIX_RESERVE - extension.len());
     let tail = length(extension, os) + SUFFIX_RESERVE;
     loop {
         let folder_units: usize = parts.iter().map(|part| length(part, os) + 1).sum();
@@ -113,6 +116,52 @@ pub fn claim(wanted: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+/// Moves the complete download `part`, kept at `staged`, to `wanted` or the first free
+/// numbered name, on another drive. Until all of it is there it has the name of a partial
+/// file. `None` when canceled; then, and on an error, `part` stays for another try and nothing
+/// is left at the other end.
+pub fn deliver(
+    part: &PartFile,
+    staged: &Path,
+    wanted: &Path,
+    cancel: &CancelToken,
+) -> io::Result<Option<PathBuf>> {
+    let claimed = claim(wanted)?;
+    let fresh = transfer::part_path(&claimed);
+    let moved = copy(&transfer::part_path(staged), &fresh, cancel).and_then(|complete| {
+        if !complete {
+            return Ok(None);
+        }
+        let path = free_name(&claimed);
+        fs::rename(&fresh, &path).map(|()| Some(path))
+    });
+    if !matches!(moved, Ok(Some(_))) {
+        let _ = fs::remove_file(&fresh);
+        return moved;
+    }
+    if let Err(error) = part.abandon() {
+        eprintln!("could not remove a file that was moved: {error}");
+    }
+    moved
+}
+
+/// Whether all was copied: `false` when canceled.
+fn copy(from: &Path, to: &Path, cancel: &CancelToken) -> io::Result<bool> {
+    let (mut from, mut to) = (fs::File::open(from)?, fs::File::create(to)?);
+    let mut buffer = vec![0; COPY_BUFFER];
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        match from.read(&mut buffer)? {
+            0 => break,
+            count => to.write_all(&buffer[..count])?,
+        }
+    }
+    to.sync_all()?;
+    Ok(true)
+}
+
 /// Removes what an unfinished download left next to its save path. The finished file, if
 /// there is one, stays.
 pub fn discard_partial(target: &Path) -> io::Result<()> {
@@ -156,6 +205,11 @@ fn length(text: &str, os: TargetOs) -> usize {
         TargetOs::Windows => text.encode_utf16().count(),
         TargetOs::MacOs => text.len(),
     }
+}
+
+/// `text` cut to at most `limit` bytes of UTF-8, whatever the system counts.
+fn shorten_bytes(text: &str, limit: usize) -> String {
+    shorten(text, limit, TargetOs::MacOs)
 }
 
 fn shorten(text: &str, limit: usize, os: TargetOs) -> String {
@@ -217,7 +271,8 @@ mod tests {
         .unwrap();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.ends_with("長.mp4"));
-        assert_eq!(name.encode_utf16().count(), 255 - SUFFIX_RESERVE);
+        assert!(name.len() <= MAX_NAME_BYTES - SUFFIX_RESERVE);
+        assert!(name.len() > MAX_NAME_BYTES - SUFFIX_RESERVE - "長".len());
     }
 
     #[test]
@@ -248,7 +303,7 @@ mod tests {
             for part in below.iter() {
                 let part = part.to_string_lossy();
                 prop_assert!(!part.is_empty() && !part.ends_with(['.', ' ']), "{:?}", part);
-                prop_assert!(length(&part, os) <= 255);
+                prop_assert!(length(&part, os) <= 255 && part.len() <= MAX_NAME_BYTES);
             }
             let whole = length(&path.to_string_lossy(), os) + SUFFIX_RESERVE;
             let limit = if windows { 259 } else { 1023 };

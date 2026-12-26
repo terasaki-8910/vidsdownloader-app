@@ -68,6 +68,8 @@ export const ja: Translations = {
     folderLabel: "保存先",
     folderMenuHeading: "保存先",
     folderMenuOther: "ほかのフォルダを選ぶ…",
+    folderOfMethod: (folder) => `この集め方の保存先（${folder}）`,
+    folderPickFailed: "フォルダの選択画面を開けませんでした",
     add: "追加",
   },
 
@@ -165,6 +167,7 @@ export const ja: Translations = {
     DriveFull: "PikPakのドライブに空きがありません（ごみ箱も空にしてください。設定のPikPakで、保存後のコピーを削除できます）",
     DailyLimit: "PikPakのダウンロード上限に達しました（1日の上限は日本時間の午前1時ごろに戻ります）",
     DiskFull: "保存先の空き容量が足りません",
+    DestinationMissing: "保存先のフォルダが見つかりません",
     Unknown: "不明なエラーが発生しました",
   },
 
@@ -659,7 +662,6 @@ export const ja: Translations = {
     selected: (count, size) => (size === null ? `${count} 件を選択` : `${count} 件を選択 · ${size}`),
     selectedHidden: (count) => `（うち ${count} 件は非表示）`,
     destination: "保存先",
-    change: "変更",
     selectAll: "すべて選択",
     selectAllFolders: "すべてのフォルダを選択",
     download: (count) => `${count} 件をダウンロード`,
